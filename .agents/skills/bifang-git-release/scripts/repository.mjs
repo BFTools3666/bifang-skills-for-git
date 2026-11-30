@@ -1,7 +1,10 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGit, validateCommitMessage } from '../../desktop-configure-git-commits/scripts/configure_git_commit.mjs';
+
+const protectedBranches = new Set(['main', 'master']);
 
 export function initializeWorkspaceRepository(root) {
   const env = { ...process.env };
@@ -133,14 +136,142 @@ export function git({ root, initialization = false, env = process.env }) {
     }
   }
 
+  function remoteUrl(remote) {
+    remoteKnown(remote);
+    return run(['remote', 'get-url', '--', remote]).stdout.trim();
+  }
+
+  function isRemoteEmpty(remote) {
+    remoteKnown(remote);
+    return run(['ls-remote', '--', remote]).stdout.trim().length === 0;
+  }
+
+  function assertPushAllowed(remote, branch) {
+    remoteKnown(remote);
+    if (protectedBranches.has(branch) && !isRemoteEmpty(remote)) {
+      throw new Error(`远端 ${remote} 非空仓库，禁止直接向 ${branch} 推送；请切换到工作分支后再推送并创建 PR`);
+    }
+  }
+
   function remoteRefs(remote, refs) {
     remoteKnown(remote);
     const queried = run(['ls-remote', '--refs', '--', remote, ...refs]).stdout.trim();
     return new Map(queried.split(/\r?\n/u).filter(Boolean).map(line => line.split(/\s+/u).reverse()));
   }
 
+  function remoteDefaultBranch(remote) {
+    remoteKnown(remote);
+    const symref = run(['ls-remote', '--symref', '--', remote, 'HEAD'], { check: false }).stdout.trim();
+    const match = symref.match(/^ref:\s+refs\/heads\/([^\s]+)\tHEAD$/mu);
+    const heads = remoteRefs(remote, ['refs/heads/*']);
+    if (match && heads.has('refs/heads/' + match[1])) return match[1];
+    for (const candidate of ['main', 'master']) {
+      if (heads.has('refs/heads/' + candidate)) return candidate;
+    }
+    const first = [...heads.keys()].sort()[0];
+    return first ? first.slice('refs/heads/'.length) : null;
+  }
+
+  function githubRepoSlug(url) {
+    const https = url.match(/^https:\/\/github\.com\/([a-z0-9-]+\/[a-z0-9_.-]+?)(?:\.git)?\/?$/iu);
+    if (https) return https[1];
+    const ssh = url.match(/^(?:git@github\.com:|ssh:\/\/git@github\.com\/)([a-z0-9-]+\/[a-z0-9_.-]+?)(?:\.git)?\/?$/iu);
+    return ssh ? ssh[1] : null;
+  }
+
+  function describePullRequest(remote, { branch, head, base, title, body } = {}) {
+    if (isRemoteEmpty(remote)) return null;
+    const targetBase = base ?? remoteDefaultBranch(remote);
+    if (!targetBase || targetBase === branch) return null;
+    const remoteBaseHead = remoteRefs(remote, ['refs/heads/' + targetBase]).get('refs/heads/' + targetBase) ?? null;
+    const localBase = (remoteBaseHead && oid(remoteBaseHead)) || oid(remote + '/' + targetBase) || oid(targetBase);
+    let commits = [];
+    let files = [];
+    if (localBase && run(['merge-base', '--is-ancestor', localBase, head], { check: false }).returncode === 0) {
+      const range = localBase + '..' + head;
+      commits = run(['log', '--no-merges', '--format=%h %s', range]).stdout.trim().split(/\r?\n/u).filter(Boolean);
+      if (!commits.length) {
+        commits = run(['log', '--format=%h %s', range]).stdout.trim().split(/\r?\n/u).filter(Boolean);
+      }
+      files = run(['diff', '--name-status', localBase + '..' + head]).stdout.trim().split(/\r?\n/u).filter(Boolean);
+    } else {
+      commits = run(['log', '-n', '10', '--format=%h %s', head]).stdout.trim().split(/\r?\n/u).filter(Boolean);
+      files = run(['diff-tree', '--no-commit-id', '--name-status', '-r', head]).stdout.trim().split(/\r?\n/u).filter(Boolean);
+    }
+    const firstSubject = commits[0]?.replace(/^[a-f0-9]+\s+/u, '') || branch;
+    const prTitle = title?.trim() || (commits.length === 1 ? firstSubject : `${firstSubject}（${branch}）`);
+    const commitLines = commits.length ? commits.map(line => `- ${line}`).join('\n') : `- ${head.slice(0, 7)}（无新增提交记录）`;
+    const fileLines = files.length ? files.map(line => `- ${line}`).join('\n') : '- 无变更文件记录';
+    const prBody = body?.trim() || [
+      '## 本次改动内容',
+      '',
+      `- 源分支：\`${branch}\``,
+      `- 目标分支：\`${targetBase}\``,
+      '',
+      '### 提交记录',
+      commitLines,
+      '',
+      '### 变更文件',
+      fileLines,
+    ].join('\n');
+    return { base: targetBase, head: branch, title: prTitle, body: prBody, commits, files };
+  }
+
+  function runPrCli(cli, args) {
+    const result = spawnSync(cli, args, { cwd: repo.root, env, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
+    if (result.error?.code === 'ENOENT') {
+      throw new Error(`推送已完成，但未找到 PR 创建工具 ${cli}；请安装并登录 GitHub CLI（gh）后重试或手动创建 PR`);
+    }
+    if (result.error) throw new Error(`创建 PR 失败：${result.error.message}`);
+    if (result.status !== 0) {
+      throw new Error(`创建 PR 失败：${(result.stderr || result.stdout || '').trim() || '未知错误'}`);
+    }
+    return result.stdout.trim();
+  }
+
+  function createPullRequest(remote, pr) {
+    if (!pr) {
+      return { status: 'skipped', reason: '远端为空仓库首次初始化推送，无基线分支可创建 PR' };
+    }
+    const url = remoteUrl(remote);
+    const repoSlug = githubRepoSlug(url);
+    const customCli = env.BIFANG_PR_CLI;
+    if (!customCli && !repoSlug) {
+      return {
+        status: 'manual-required',
+        reason: '远端地址不是 GitHub 仓库且未配置 PR CLI，请使用以下改动描述手动创建 PR',
+        base: pr.base,
+        head: pr.head,
+        title: pr.title,
+        body: pr.body,
+      };
+    }
+    const cli = customCli || 'gh';
+    const repoArgs = repoSlug ? ['--repo', repoSlug] : [];
+    const listed = runPrCli(cli, ['pr', 'list', ...repoArgs, '--head', pr.head, '--base', pr.base,
+      '--state', 'open', '--json', 'url,number,title']);
+    let existing = [];
+    try { existing = listed ? JSON.parse(listed) : []; } catch { existing = []; }
+    if (Array.isArray(existing) && existing.length > 0 && existing[0]?.url) {
+      const target = String(existing[0].number ?? existing[0].url);
+      runPrCli(cli, ['pr', 'edit', target, ...repoArgs, '--title', pr.title, '--body', pr.body]);
+      return { status: 'updated', url: existing[0].url, number: existing[0].number,
+        base: pr.base, head: pr.head, title: pr.title, body: pr.body };
+    }
+    const createdUrl = runPrCli(cli, ['pr', 'create', ...repoArgs, '--base', pr.base, '--head', pr.head,
+      '--title', pr.title, '--body', pr.body]);
+    return { status: 'created', url: createdUrl, base: pr.base, head: pr.head, title: pr.title, body: pr.body };
+  }
+
   function publishRefs(remote, targets) {
     remoteKnown(remote);
+    const protectedTargets = targets
+      .filter(({ ref }) => ref.startsWith('refs/heads/'))
+      .map(({ ref }) => ref.slice('refs/heads/'.length))
+      .filter(branch => protectedBranches.has(branch));
+    if (protectedTargets.length && !isRemoteEmpty(remote)) {
+      throw new Error(`远端 ${remote} 非空仓库，禁止直接向 ${protectedTargets.join('、')} 推送；请切换到工作分支后再推送并创建 PR`);
+    }
     const push = run(['push', '--no-follow-tags', '--', remote,
       ...targets.map(({ ref, expected }) => expected + ':' + ref)], { check: false });
     const actual = remoteRefs(remote, targets.map(({ ref }) => ref));
@@ -155,8 +286,10 @@ export function git({ root, initialization = false, env = process.env }) {
     const ref = 'refs/tags/' + tagName;
     const tagOid = oid(ref);
     if (!tagOid || oid(ref + '^{commit}') !== head) throw new Error('标签与待推送源码提交不一致');
+    const pushSourceBranch = includeBranch && branch !== channel &&
+      (!protectedBranches.has(branch) || isRemoteEmpty(remote));
     return publishRefs(remote, [
-      ...(includeBranch && branch !== channel ? [{ ref: 'refs/heads/' + branch, expected: head }] : []),
+      ...(pushSourceBranch ? [{ ref: 'refs/heads/' + branch, expected: head }] : []),
       { ref: 'refs/heads/' + channel, expected: head },
       { ref, expected: tagOid },
     ]);
@@ -169,7 +302,9 @@ export function git({ root, initialization = false, env = process.env }) {
     finally { fs.rmdirSync(directory); }
   }
 
-  return { inspect, inspectShip, inspectBranch, commit, tag, remoteKnown, publish, withLock, oid, baseline, assertScopeUnstaged,
+  return { inspect, inspectShip, inspectBranch, commit, tag, remoteKnown, isRemoteEmpty, assertPushAllowed,
+    checkRefFormat: ref => run(['check-ref-format', ref]),
+    remoteDefaultBranch, describePullRequest, createPullRequest, publish, withLock, oid, baseline, assertScopeUnstaged,
     inspectBaseline: () => branchPosition(undefined, { baseline: true }),
     baselineFiles, changedBaselinePaths,
     readCommitted: (head, file) => run(['show', head + ':' + file]).stdout,
@@ -177,7 +312,10 @@ export function git({ root, initialization = false, env = process.env }) {
     branchChanges: (base, head) => base && run(['merge-base', '--is-ancestor', base, head], { check: false }).returncode === 0
       ? run(['diff', '--name-only', '--no-renames', '-z', base, head]).stdout.split('\0').filter(Boolean)
       : null,
-    pushBranch: (remote, { branch, head }) => publishRefs(remote, [{ ref: 'refs/heads/' + branch, expected: head }]),
+    pushBranch: (remote, { branch, head }) => {
+      assertPushAllowed(remote, branch);
+      return publishRefs(remote, [{ ref: 'refs/heads/' + branch, expected: head }]);
+    },
     versionTags: (version, prefix = 'v') => run(['tag', '--list', prefix + version, prefix + version + '-*'])
       .stdout.trim().split(/\r?\n/u).filter(Boolean),
     unstage: paths => run(['--literal-pathspecs', 'restore', '--staged', '--', ...paths]),
