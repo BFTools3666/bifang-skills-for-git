@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,10 +7,58 @@ import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGi
 
 const protectedBranches = new Set(['main', 'master']);
 
-export function initializeWorkspaceRepository(root) {
-  const env = { ...process.env };
+/** 去掉会把命令重定向到其他仓库的 GIT_* 变量。 */
+function isolatedEnvironment(env = process.env) {
+  const isolated = { ...env };
   for (const name of ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
-    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_PREFIX']) delete env[name];
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_PREFIX']) delete isolated[name];
+  return isolated;
+}
+
+function isolatedGit(root, args) {
+  return spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+    '-C', root, ...args], { env: isolatedEnvironment(), encoding: 'buffer', maxBuffer: 32 * 1024 * 1024, windowsHide: true });
+}
+
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+/**
+ * 读取项目本地仓库的 HEAD、分支、索引与工作区状态摘要，供迁移在预览和应用之间复核。
+ * moving 为 true 时项目目录将整体下移，须为独立 .git 目录且没有外部工作树或对象库。
+ */
+export function repositoryIdentity(root, moving) {
+  const dotGit = path.join(root, '.git');
+  const entry = fs.lstatSync(dotGit, { throwIfNoEntry: false });
+  if (!entry) {
+    if (moving && isolatedGit(root, ['rev-parse', '--show-toplevel']).status === 0) {
+      throw new Error('项目属于外层 Git 工作区，请选择独立项目的 Git 根');
+    }
+    return null;
+  }
+  if (!entry.isDirectory()) {
+    if (moving) throw new Error('目录迁移需要本地 .git 目录，当前项目由外部 Git 工作区管理');
+    return null;
+  }
+  const worktree = isolatedGit(root, ['config', '--local', '--get', 'core.worktree']);
+  if (moving && (worktree.status === 0 || ['commondir', 'worktrees', 'objects/info/alternates']
+    .some(relative => fs.existsSync(path.join(dotGit, relative))))) {
+    throw new Error('Git 项目声明了外部工作树或对象库，需先处理这些路径再迁移目录');
+  }
+  const head = isolatedGit(root, ['rev-parse', '--verify', 'HEAD']);
+  const branch = isolatedGit(root, ['symbolic-ref', '--quiet', 'HEAD']);
+  const status = isolatedGit(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=all']);
+  if (status.status !== 0) throw new Error('无法读取项目 Git 状态：' + String(status.stderr || status.error?.message));
+  const index = path.join(dotGit, 'index');
+  return {
+    head: head.status === 0 ? String(head.stdout).trim() : null,
+    branch: branch.status === 0 ? String(branch.stdout).trim() : null,
+    indexSha256: fs.existsSync(index) ? sha256(fs.readFileSync(index)) : null,
+    statusSha256: sha256(status.stdout),
+  };
+}
+
+export function initializeWorkspaceRepository(root) {
+  const env = isolatedEnvironment();
   const enclosing = runGit(root, ['rev-parse', '--show-toplevel'], { env, check: false });
   if (enclosing.returncode === 0) throw new Error('新 Monorepo 不能创建在现有 Git 仓库内');
   runGit(root, ['init', '--initial-branch=main', '--template='], { env });
@@ -308,6 +357,9 @@ export function git({ root, initialization = false, env = process.env }) {
     inspectBaseline: () => branchPosition(undefined, { baseline: true }),
     baselineFiles, changedBaselinePaths,
     readCommitted: (head, file) => run(['show', head + ':' + file]).stdout,
+    // 一次 ls-tree 返回给定路径中已在提交里的条目，替代逐个 rev-parse。
+    committedPaths: (head, paths) => new Set(paths.length ? run(['--literal-pathspecs', 'ls-tree', '--name-only', '-z', head, '--',
+      ...paths]).stdout.split('\0').filter(Boolean) : []),
     remoteBranch: (remote, branch) => remoteRefs(remote, ['refs/heads/' + branch]).get('refs/heads/' + branch) ?? null,
     branchChanges: (base, head) => base && run(['merge-base', '--is-ancestor', base, head], { check: false }).returncode === 0
       ? run(['diff', '--name-only', '--no-renames', '-z', base, head]).stdout.split('\0').filter(Boolean)
