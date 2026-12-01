@@ -15,12 +15,19 @@
       "skill": ".agents/skills/desktop-configure-git-commits/SKILL.md"
     },
     {
+      "id": "git.cleanup",
+      "title": "清理已合并 Git 分支",
+      "keywords": ["清理分支", "删除已合并分支", "远端主分支", "分支清理"],
+      "phase": "deliver",
+      "skill": ".agents/skills/bifang-git-cleanup/SKILL.md"
+    },
+    {
       "id": "git.release",
       "title": "Git 源码发布与渠道引用",
-      "keywords": ["Git 管理", "发布分支", "标签", "远端推送"],
+      "keywords": ["Git 管理", "分类分支", "新需求", "Bug 修复", "重构", "PR", "发布分支", "标签", "远端推送"],
       "phase": "deliver",
       "skill": ".agents/skills/bifang-git-release/SKILL.md",
-      "requires": ["git.commits", "workflow.forms", "workflow.stages", "version.project"]
+      "requires": ["git.commits", "git.cleanup", "workflow.forms", "workflow.stages", "version.project"]
     }
   ]
 }

@@ -1,0 +1,108 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const types = new Set(['feature', 'fixed', 'reconstructor']);
+export function branchType(branch) {
+  const match = /^(?:(feature|fixed)-\d{8}-.+|(reconstructor)-\d{8})$/u.exec(branch);
+  return match?.[1] ?? match?.[2] ?? null;
+}
+
+function branchDate(value) {
+  const now = new Date();
+  const date = value ?? [now.getFullYear(), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0')].join('-');
+  const parsed = new Date(date + 'T00:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(date) || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+    throw new Error('分支日期须为有效的 YYYY-MM-DD');
+  }
+  return date;
+}
+
+const hookScript = `#!/bin/sh
+branch=$(git symbolic-ref -q --short HEAD) || exit 0
+date_pattern='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+case "$branch" in
+  feature-$date_pattern-?*|fixed-$date_pattern-?*|reconstructor-$date_pattern) ;;
+  *) exit 0 ;;
+esac
+type=\${branch%%-*}
+trailers=$(git -c trailer.separators=: interpret-trailers --parse --no-divider -- "$1") || exit 1
+if ! printf '%s\\n' "$trailers" | awk -F: 'tolower($1) == "bifang-change-type" && ++count > 1 { exit 1 }'; then
+  echo '提交尾注包含重复的 Bifang-Change-Type，请保留一条后重试。' >&2
+  exit 1
+fi
+exec git -c trailer.separators=: interpret-trailers --no-divider --in-place --if-exists replace --if-missing add --trailer "Bifang-Change-Type: $type" -- "$1"
+`;
+
+function installHook(run, commonDir) {
+  const command = 'sh "$(git rev-parse --git-common-dir)/bifang-classify-commit"';
+  const prefix = 'hook.bifang-classify-change.';
+  const key = prefix + 'event';
+  const probe = run(['-c', key + '=prepare-commit-msg', '-c', prefix + 'command=true', 'hook', 'list', 'prepare-commit-msg'], { check: false });
+  const supportsConfig = probe.returncode === 0 && probe.stdout.split(/\r?\n/u).includes('bifang-classify-change');
+  const file = supportsConfig ? path.join(commonDir, 'bifang-classify-commit') :
+    run(['rev-parse', '--path-format=absolute', '--git-path', 'hooks/prepare-commit-msg']).stdout.trimEnd();
+  const existing = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (existing && (!existing.isFile() || fs.readFileSync(file, 'utf8') !== hookScript)) {
+    throw new Error('已有提交 hook，已保留原文件；请使用支持配置式 hook 的 Git 2.54 或以上版本以并存分类 hook');
+  }
+  if (supportsConfig) {
+    for (const [field, expected] of [['command', command], ['event', 'prepare-commit-msg'], ['enabled', 'true']]) {
+      const values = run(['config', '--get-all', prefix + field], { check: false }).stdout.trimEnd();
+      if (values && values !== expected) throw new Error('分类 hook 配置已被占用：' + prefix + field);
+    }
+  } else if (path.dirname(file) !== path.join(commonDir, 'hooks') || fs.lstatSync(path.dirname(file), { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error('当前 Git 使用自定义 hooksPath；请使用支持配置式 hook 的 Git 2.54 或以上版本以保留已有 hooks');
+  }
+  if (!existing) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, hookScript, { flag: 'wx', mode: 0o755 });
+  }
+  if (supportsConfig) {
+    run(['config', '--local', prefix + 'command', command]);
+    run(['config', '--local', key, 'prepare-commit-msg']);
+  }
+}
+
+export function branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, fetchObjects, commonDir }) {
+  function planBranch({ type, date: inputDate, summary = '', remote = 'origin' }) {
+    if (!types.has(type)) throw new Error('分支类别须为 feature、fixed 或 reconstructor');
+    const date = branchDate(inputDate);
+    const slug = String(summary).normalize('NFC').replace(/[^\p{L}\p{M}\p{N}_]+/gu, '-').replace(/^[-_]+|[-_]+$/gu, '');
+    if (type !== 'reconstructor' && !/[\p{L}\p{N}]/u.test(slug)) {
+      throw new Error('功能或修复分支需要需求简述');
+    }
+    const branch = [type, date.replaceAll('-', ''), ...(type === 'reconstructor' ? [] : [slug])].join('-');
+    run(['check-ref-format', '--branch', branch]);
+    const position = inspectBranch();
+    const base = mainBranch(remote);
+    const refs = remoteRefs(remote, ['refs/heads/' + base, 'refs/heads/' + branch]);
+    const baseHead = refs.get('refs/heads/' + base);
+    if (!baseHead) throw new Error('远端主分支已变化，请重新预览');
+    if (oid('refs/heads/' + branch) || refs.has('refs/heads/' + branch)) throw new Error('同名分支已存在：' + branch);
+    return { type, date, summary: slug, branch, remote, base, baseHead, position };
+  }
+  function createBranch(plan) {
+    const current = planBranch(plan);
+    if (current.branch !== plan.branch || current.base !== plan.base || current.baseHead !== plan.baseHead ||
+        current.position.branch !== plan.position.branch || current.position.head !== plan.position.head) {
+      throw new Error('分支创建预览已变化，请重新预览');
+    }
+    fetchObjects(plan.remote, [plan.baseHead]);
+    installHook(run, commonDir);
+    run(['switch', '--no-track', '-c', plan.branch, plan.baseHead]);
+    try {
+      run(['pull', '--ff-only', '--no-rebase', '--no-tags', '--', plan.remote, 'refs/heads/' + plan.base]);
+      return { ...current, head: inspectBranch(plan.branch).head };
+    } catch (error) {
+      // A changed post-checkout hook or worktree is user data; never force a rollback over it.
+      const ref = 'refs/heads/' + plan.branch;
+      if (run(['symbolic-ref', '-q', 'HEAD'], { check: false }).stdout.trim() === ref &&
+          oid(ref) === plan.baseHead && !run(['status', '--porcelain', '--untracked-files=all']).stdout) {
+        run(['switch', '--', plan.position.branch]);
+        run(['update-ref', '-d', ref, plan.baseHead]);
+      }
+      throw error;
+    }
+  }
+  return { planBranch, createBranch };
+}

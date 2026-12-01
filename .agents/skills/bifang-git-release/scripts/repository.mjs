@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { branchDriver, branchType } from './branches.mjs';
+import { cleanupDriver } from '../../bifang-git-cleanup/scripts/cleanup.mjs';
 import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGit, validateCommitMessage } from '../../desktop-configure-git-commits/scripts/configure_git_commit.mjs';
 
 const protectedBranches = new Set(['main', 'master']);
@@ -86,12 +88,10 @@ export function git({ root, initialization = false, env = process.env }) {
     for (const name of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
       if (oid(name)) throw new Error('仓库有未完成的 Git 操作：' + name);
     }
-    if (shippingChannel !== undefined) {
-      const gitDirectory = run(['rev-parse', '--absolute-git-dir']).stdout.trimEnd();
-      for (const name of ['rebase-merge', 'rebase-apply', 'sequencer']) {
-        if (fs.lstatSync(path.join(gitDirectory, name), { throwIfNoEntry: false })) {
-          throw new Error('仓库有未完成的 Git 操作：' + name);
-        }
+    const gitDirectory = run(['rev-parse', '--absolute-git-dir']).stdout.trimEnd();
+    for (const name of ['rebase-merge', 'rebase-apply', 'sequencer']) {
+      if (fs.lstatSync(path.join(gitDirectory, name), { throwIfNoEntry: false })) {
+        throw new Error('仓库有未完成的 Git 操作：' + name);
       }
     }
     if (!baseline && run(['status', '--porcelain=v1', '--untracked-files=all']).stdout) {
@@ -246,7 +246,7 @@ export function git({ root, initialization = false, env = process.env }) {
   }
 
   function assertPushAllowed(remote, branch) {
-    remoteKnown(remote);
+    assertPushRemote(remote);
     if (protectedBranches.has(branch) && !isRemoteEmpty(remote)) {
       throw new Error(`远端 ${remote} 非空仓库，禁止直接向 ${branch} 推送；请切换到工作分支后再推送并创建 PR`);
     }
@@ -271,6 +271,21 @@ export function git({ root, initialization = false, env = process.env }) {
     return first ? first.slice('refs/heads/'.length) : null;
   }
 
+  function mainBranch(remote, defaultBranch = remoteDefaultBranch(remote)) {
+    let base = defaultBranch;
+    if (!protectedBranches.has(base)) {
+      const heads = remoteRefs(remote, ['refs/heads/main', 'refs/heads/master']);
+      base = ['main', 'master'].find(name => heads.has('refs/heads/' + name));
+    }
+    if (!base) throw new Error('远端需要已提交的 main 或 master；空仓库请先推送初始主分支');
+    return base;
+  }
+
+  function fetchObjects(remote, heads) {
+    const missing = heads.filter(head => !oid(head + '^{commit}'));
+    if (missing.length) run(['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--', remote, ...missing]);
+  }
+
   function githubRepoSlug(url) {
     const https = url.match(/^https:\/\/github\.com\/([a-z0-9-]+\/[a-z0-9_.-]+?)(?:\.git)?\/?$/iu);
     if (https) return https[1];
@@ -278,30 +293,40 @@ export function git({ root, initialization = false, env = process.env }) {
     return ssh ? ssh[1] : null;
   }
 
+  function assertPushRemote(remote) {
+    const readUrl = remoteUrl(remote);
+    const destinations = run(['remote', 'get-url', '--push', '--all', '--', remote]).stdout.trim().split(/\r?\n/u);
+    const readSlug = githubRepoSlug(readUrl)?.toLowerCase();
+    if (destinations.length !== 1 || (destinations[0] !== readUrl &&
+        (!readSlug || githubRepoSlug(destinations[0])?.toLowerCase() !== readSlug))) {
+      throw new Error('请配置读写指向同一仓库的单个远端，以核对待推送或清理的分支');
+    }
+  }
+
   function describePullRequest(remote, { branch, head, base, title, body } = {}) {
     if (isRemoteEmpty(remote)) return null;
-    const targetBase = base ?? remoteDefaultBranch(remote);
-    if (!targetBase || targetBase === branch) return null;
-    const remoteBaseHead = remoteRefs(remote, ['refs/heads/' + targetBase]).get('refs/heads/' + targetBase) ?? null;
-    const localBase = (remoteBaseHead && oid(remoteBaseHead)) || oid(remote + '/' + targetBase) || oid(targetBase);
-    let commits = [];
-    let files = [];
-    if (localBase && run(['merge-base', '--is-ancestor', localBase, head], { check: false }).returncode === 0) {
-      const range = localBase + '..' + head;
-      commits = run(['log', '--no-merges', '--format=%h %s', range]).stdout.trim().split(/\r?\n/u).filter(Boolean);
-      if (!commits.length) {
-        commits = run(['log', '--format=%h %s', range]).stdout.trim().split(/\r?\n/u).filter(Boolean);
-      }
-      files = run(['diff', '--name-status', localBase + '..' + head]).stdout.trim().split(/\r?\n/u).filter(Boolean);
-    } else {
-      commits = run(['log', '-n', '10', '--format=%h %s', head]).stdout.trim().split(/\r?\n/u).filter(Boolean);
-      files = run(['diff-tree', '--no-commit-id', '--name-status', '-r', head]).stdout.trim().split(/\r?\n/u).filter(Boolean);
-    }
+    const targetBase = base ?? mainBranch(remote);
+    run(['check-ref-format', 'refs/heads/' + targetBase]);
+    if (targetBase === branch) throw new Error('PR 目标不能是当前开发分支');
+    const ref = 'refs/heads/' + targetBase;
+    const baseHead = remoteRefs(remote, [ref]).get(ref);
+    if (!baseHead) throw new Error('远端不存在所选 PR 目标分支：' + targetBase);
+    fetchObjects(remote, [baseHead]);
+    const range = baseHead + '..' + head;
+    const commits = run(['log', '--format=%h %s', range]).stdout.trim().split(/\r?\n/u).filter(Boolean);
+    if (!commits.length) throw new Error('当前分支没有目标分支之外的提交，无法创建 PR');
+    const files = run(['-c', 'core.quotePath=false', 'diff', '--name-status', baseHead + '...' + head])
+      .stdout.trim().split(/\r?\n/u).filter(Boolean);
+    const type = branchType(branch);
+    const prefix = { feature: 'feat', fixed: 'fix', reconstructor: 'refactor' }[type];
     const firstSubject = commits[0]?.replace(/^[a-f0-9]+\s+/u, '') || branch;
-    const prTitle = title?.trim() || (commits.length === 1 ? firstSubject : `${firstSubject}（${branch}）`);
+    const description = title?.trim() || firstSubject;
+    const prTitle = prefix && !new RegExp('^' + prefix + '(?:\\([^)]*\\))?!?:\\s', 'u').test(description)
+      ? prefix + ': ' + description : description;
     const commitLines = commits.length ? commits.map(line => `- ${line}`).join('\n') : `- ${head.slice(0, 7)}（无新增提交记录）`;
     const fileLines = files.length ? files.map(line => `- ${line}`).join('\n') : '- 无变更文件记录';
-    const prBody = body?.trim() || [
+    const prBody = [
+      ...(body?.trim() ? [body.trim(), ''] : []),
       '## 本次改动内容',
       '',
       `- 源分支：\`${branch}\``,
@@ -312,14 +337,15 @@ export function git({ root, initialization = false, env = process.env }) {
       '',
       '### 变更文件',
       fileLines,
+      ...(type ? ['', 'Bifang-Change-Type: ' + type] : []),
     ].join('\n');
-    return { base: targetBase, head: branch, title: prTitle, body: prBody, commits, files };
+    return { base: targetBase, baseHead, head: branch, title: prTitle, body: prBody, commits, files };
   }
 
   function runPrCli(cli, args) {
     const result = spawnSync(cli, args, { cwd: repo.root, env, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
     if (result.error?.code === 'ENOENT') {
-      throw new Error(`推送已完成，但未找到 PR 创建工具 ${cli}；请安装并登录 GitHub CLI（gh）后重试或手动创建 PR`);
+      throw new Error(`未找到 PR 工具 ${cli}，请配置并登录 PR CLI`);
     }
     if (result.error) throw new Error(`创建 PR 失败：${result.error.message}`);
     if (result.status !== 0) {
@@ -328,42 +354,64 @@ export function git({ root, initialization = false, env = process.env }) {
     return result.stdout.trim();
   }
 
-  function createPullRequest(remote, pr) {
-    if (!pr) {
-      return { status: 'skipped', reason: '远端为空仓库首次初始化推送，无基线分支可创建 PR' };
-    }
-    const url = remoteUrl(remote);
-    const repoSlug = githubRepoSlug(url);
-    const customCli = env.BIFANG_PR_CLI;
-    if (!customCli && !repoSlug) {
-      return {
-        status: 'manual-required',
-        reason: '远端地址不是 GitHub 仓库且未配置 PR CLI，请使用以下改动描述手动创建 PR',
-        base: pr.base,
-        head: pr.head,
-        title: pr.title,
-        body: pr.body,
-      };
-    }
-    const cli = customCli || 'gh';
+  function openPullRequests(remote, pr) {
+    const repoSlug = githubRepoSlug(remoteUrl(remote));
+    if (!env.BIFANG_PR_CLI && !repoSlug) throw new Error('请为所选远端配置兼容 gh 的 BIFANG_PR_CLI 以创建 PR');
+    const cli = env.BIFANG_PR_CLI || 'gh';
     const repoArgs = repoSlug ? ['--repo', repoSlug] : [];
     const listed = runPrCli(cli, ['pr', 'list', ...repoArgs, '--head', pr.head, '--base', pr.base,
-      '--state', 'open', '--json', 'url,number,title']);
-    let existing = [];
-    try { existing = listed ? JSON.parse(listed) : []; } catch { existing = []; }
-    if (Array.isArray(existing) && existing.length > 0 && existing[0]?.url) {
-      const target = String(existing[0].number ?? existing[0].url);
-      runPrCli(cli, ['pr', 'edit', target, ...repoArgs, '--title', pr.title, '--body', pr.body]);
-      return { status: 'updated', url: existing[0].url, number: existing[0].number,
-        base: pr.base, head: pr.head, title: pr.title, body: pr.body };
+      '--state', 'open', '--json', 'url,number,title,isCrossRepository']);
+    const existing = JSON.parse(listed);
+    if (!Array.isArray(existing)) throw new Error('PR CLI 返回了无效的 PR 列表');
+    return { cli, repoArgs, existing: existing.find(pr => pr?.url && pr.isCrossRepository !== true) };
+  }
+
+  function createPullRequest(remote, pr) {
+    if (!pr) return { status: 'skipped', reason: '远端为空仓库首次初始化推送，无基线分支可创建 PR' };
+    let temp;
+    try {
+      const { cli, repoArgs, existing } = openPullRequests(remote, pr);
+      const args = ['--title', pr.title];
+      if (env.BIFANG_PR_CLI) args.push('--body', pr.body);
+      else {
+        temp = fs.mkdtempSync(path.join(os.tmpdir(), 'bifang-pr-'));
+        const file = path.join(temp, 'body.md');
+        fs.writeFileSync(file, pr.body, { mode: 0o600 });
+        args.push('--body-file', file);
+      }
+      const contents = { base: pr.base, head: pr.head, title: pr.title, body: pr.body };
+      if (existing?.url) {
+        runPrCli(cli, ['pr', 'edit', String(existing.number ?? existing.url), ...repoArgs, ...args]);
+        return { status: 'updated', url: existing.url, number: existing.number, ...contents };
+      }
+      const url = runPrCli(cli, ['pr', 'create', ...repoArgs, '--base', pr.base, '--head', pr.head, ...args]);
+      if (!url) throw new Error('PR CLI 未返回新建 PR 地址');
+      return { status: 'created', url, ...contents };
+    } catch (error) {
+      throw new Error('工作分支已推送，但 PR 未确认完成。修复后重新预览并应用 push，会创建或更新同一 PR：' + error.message);
+    } finally {
+      if (temp) fs.rmSync(temp, { recursive: true, force: true });
     }
-    const createdUrl = runPrCli(cli, ['pr', 'create', ...repoArgs, '--base', pr.base, '--head', pr.head,
-      '--title', pr.title, '--body', pr.body]);
-    return { status: 'created', url: createdUrl, base: pr.base, head: pr.head, title: pr.title, body: pr.body };
+  }
+
+  function mergedPullRequest(remote, base, baseHead, branch, head) {
+    const slug = githubRepoSlug(remoteUrl(remote));
+    if (!env.BIFANG_PR_CLI && !slug) return null;
+    const args = ['pr', 'list', ...(slug ? ['--repo', slug] : []), '--base', base, '--head', branch, '--state', 'merged',
+      '--json', 'number,headRefName,headRefOid,baseRefName,mergeCommit,isCrossRepository'];
+    const result = spawnSync(env.BIFANG_PR_CLI || 'gh', args, { cwd: repo.root, env, encoding: 'utf8' });
+    if (result.status !== 0) return null;
+    let pulls;
+    try { pulls = JSON.parse(result.stdout); } catch { return null; }
+    if (!Array.isArray(pulls)) return null;
+    const match = pulls.find(pr => pr?.isCrossRepository === false && pr.baseRefName === base &&
+      pr.headRefName === branch && pr.headRefOid === head && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u.test(pr.mergeCommit?.oid) &&
+      run(['--no-replace-objects', 'merge-base', '--is-ancestor', pr.mergeCommit.oid, baseHead], { check: false }).returncode === 0);
+    return match ? { number: match.number, mergeHead: match.mergeCommit.oid } : null;
   }
 
   function publishRefs(remote, targets, { atomic = false } = {}) {
-    remoteKnown(remote);
+    assertPushRemote(remote);
     const protectedTargets = targets
       .filter(({ ref }) => ref.startsWith('refs/heads/'))
       .map(({ ref }) => ref.slice('refs/heads/'.length))
@@ -371,7 +419,8 @@ export function git({ root, initialization = false, env = process.env }) {
     if (protectedTargets.length && !isRemoteEmpty(remote)) {
       throw new Error(`远端 ${remote} 非空仓库，禁止直接向 ${protectedTargets.join('、')} 推送；请切换到工作分支后再推送并创建 PR`);
     }
-    const push = run(['push', '--no-follow-tags', ...(atomic ? ['--atomic'] : []), '--', remote,
+    const leases = protectedTargets.map(branch => '--force-with-lease=refs/heads/' + branch + ':');
+    const push = run(['push', '--no-follow-tags', ...leases, ...(atomic ? ['--atomic'] : []), '--', remote,
       ...targets.map(({ ref, expected }) => expected + ':' + ref)], { check: false });
     const actual = remoteRefs(remote, targets.map(({ ref }) => ref));
     const report = targets.map(item => ({ ...item, actual: actual.get(item.ref) ?? null }));
@@ -401,7 +450,9 @@ export function git({ root, initialization = false, env = process.env }) {
     finally { fs.rmdirSync(directory); }
   }
 
-  return { inspect, inspectShip, inspectBranch, commit, tag, releaseChannelHead, finishRelease, remoteKnown, isRemoteEmpty, assertPushAllowed,
+  return { ...branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, fetchObjects, commonDir: repo.commonDir }),
+    ...cleanupDriver({ run, oid, mainBranch, remoteDefaultBranch, remoteRefs, fetchObjects, assertPushRemote, mergedPullRequest, commonDir: repo.commonDir }),
+    inspect, inspectShip, inspectBranch, commit, tag, releaseChannelHead, finishRelease, remoteKnown, isRemoteEmpty, assertPushAllowed,
     checkRefFormat: ref => run(['check-ref-format', ref]),
     remoteDefaultBranch, describePullRequest, createPullRequest, publish, withLock, oid, baseline, assertScopeUnstaged,
     inspectBaseline: () => branchPosition(undefined, { baseline: true }),
@@ -414,8 +465,20 @@ export function git({ root, initialization = false, env = process.env }) {
     branchChanges: (base, head) => base && run(['merge-base', '--is-ancestor', base, head], { check: false }).returncode === 0
       ? run(['diff', '--name-only', '--no-renames', '-z', base, head]).stdout.split('\0').filter(Boolean)
       : null,
-    pushBranch: (remote, { branch, head }) => {
+    pushBranch: (remote, { branch, head }, pr) => {
       assertPushAllowed(remote, branch);
+      const current = inspectBranch(branch);
+      if (current.head !== head) throw new Error('待推送提交与当前工作分支不一致');
+      if (!isRemoteEmpty(remote)) {
+        if (pr === null) throw new Error('远端已初始化，请重新预览推送与 PR');
+        const target = pr ?? describePullRequest(remote, { branch, head });
+        if (target.head !== branch || remoteRefs(remote, ['refs/heads/' + target.base]).get('refs/heads/' + target.base) !== target.baseHead) {
+          throw new Error('PR 分支已变化，请重新预览');
+        }
+        openPullRequests(remote, target);
+      } else if (pr) {
+        throw new Error('远端主分支已移除，请重新预览');
+      }
       return publishRefs(remote, [{ ref: 'refs/heads/' + branch, expected: head }]);
     },
     versionTags: (version, prefix = 'v') => run(['tag', '--list', prefix + version, prefix + version + '-*'])
