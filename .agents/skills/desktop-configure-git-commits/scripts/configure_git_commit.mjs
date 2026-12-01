@@ -54,8 +54,8 @@ function lstatOrNull(value) {
 }
 
 /** 在精确项目根运行 Git，并把失败转换为可读且不含 shell 展开的错误。 */
-export function runGit(root, args, { check = true, env = process.env } = {}) {
-  const result = spawnSync("git", ["-C", root, ...args], { encoding: null, env });
+export function runGit(root, args, { check = true, env = process.env, input } = {}) {
+  const result = spawnSync("git", ["-C", root, ...args], { encoding: null, env, input });
   if (result.error?.code === "ENOENT") throw new ConfigurationError("git executable is unavailable");
   if (result.error) throw new ConfigurationError(`git ${args.join(" ")} failed: ${result.error.message}`);
   let stdout;

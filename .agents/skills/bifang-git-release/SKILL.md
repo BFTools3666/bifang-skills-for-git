@@ -14,8 +14,8 @@ Harness 下游 Monorepo 的 Git 操作从 Workspace 根执行。用 `finalize --
 
 ## 与下游发布流程联动
 
-正式发布由 `release.workflow` 编排并由开发人员调用，决定将代码提交到哪个分支以及如何打 tag。Git 驱动在该流程中执行受检提交、绑定标签并复读远端引用。
+正式发布由 `release.workflow` 编排并由开发人员调用，从干净的 `main` 或 `master` 创建发布提交。Git 驱动将选定的本地渠道分支快进到该提交，并在同一事务中绑定发布标签。
 
-已选发布推送动作通过 `ship` 执行。Monorepo 默认按成员渠道分支与标签发布（如 `portal/release` 与 `portal/v1.0.0-20261130`，或开发人员在发布请求中确认的目标分支与标签），工作分支通过 `push` 推送并创建 PR。Harness 复读远端引用，部分失败可沿原提交重试。
+已选发布推送动作通过 `ship` 执行。只推送本次标签与所选的 `test`、`beta` 或 `release` 渠道，随后复读远端引用。Monorepo 默认按成员打标签，例如 `portal/v1.0.0-20261130`，渠道分支由所有成员共用。普通工作分支通过 `push` 推送并创建 PR。
 
 Harness 从已选计划加载本 Skill 的 [Git 仓库驱动](scripts/repository.mjs)。

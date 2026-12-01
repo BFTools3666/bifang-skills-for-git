@@ -6,6 +6,7 @@ import path from 'node:path';
 import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGit, validateCommitMessage } from '../../desktop-configure-git-commits/scripts/configure_git_commit.mjs';
 
 const protectedBranches = new Set(['main', 'master']);
+const releaseChannels = new Set(['test', 'beta', 'release']);
 
 /** 去掉会把命令重定向到其他仓库的 GIT_* 变量。 */
 function isolatedEnvironment(env = process.env) {
@@ -178,6 +179,55 @@ export function git({ root, initialization = false, env = process.env }) {
     if (oid('refs/tags/' + ref + '^{commit}') !== head) throw new Error('标签复读与本地提交不一致');
   }
 
+  function releaseChannelHead(channel, sourceHead) {
+    if (!releaseChannels.has(channel)) throw new Error('无效的发布渠道分支：' + channel);
+    const ref = 'refs/heads/' + channel;
+    if (run(['symbolic-ref', '--quiet', ref], { check: false }).returncode === 0) {
+      throw new Error('发布渠道须为直接引用：' + channel);
+    }
+    const previous = oid(ref);
+    if (previous && previous !== sourceHead && run(['merge-base', '--is-ancestor', previous, sourceHead], { check: false }).returncode !== 0) {
+      throw new Error('本地渠道分支无法快进：' + channel);
+    }
+    if (run(['worktree', 'list', '--porcelain', '-z']).stdout.split('\0').includes('branch ' + ref)) {
+      throw new Error('其他工作树已检出发布渠道分支：' + channel);
+    }
+    return previous;
+  }
+
+  function releaseTagObject(name, head) {
+    if (run(['config', '--bool', '--get', 'tag.gpgSign'], { check: false }).stdout.trim() !== 'true') return head;
+    // Let git create the signed object without publishing its final ref ahead of the channel.
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'bifang-release-tag-'));
+    try {
+      const format = run(['rev-parse', '--show-object-format']).stdout.trim();
+      run(['init', '--bare', '--template=', '--object-format=' + format, temporary]);
+      const args = ['--git-dir=' + temporary, '-c', 'include.path=' + path.join(repo.commonDir, 'config')];
+      const objects = run(['rev-parse', '--path-format=absolute', '--git-path', 'objects']).stdout.trimEnd();
+      const options = { env: { ...env, GIT_OBJECT_DIRECTORY: objects } };
+      run([...args, 'tag', '-s', '-m', name, '--', name, head], options);
+      return run([...args, 'rev-parse', 'refs/tags/' + name], options).stdout.trim();
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true });
+    }
+  }
+
+  function finishRelease(branch, channel, name, head, previous) {
+    if (!protectedBranches.has(branch)) throw new Error('发布来源须为 main 或 master');
+    if (releaseChannelHead(channel, head) !== previous) throw new Error('本地发布渠道已变化，请重新预览');
+    const tagRef = 'refs/tags/' + name;
+    run(['check-ref-format', tagRef]);
+    const existing = oid(tagRef);
+    if (existing && oid(tagRef + '^{commit}') !== head) throw new Error('同名标签指向其他提交：' + name);
+    const zero = '0'.repeat(head.length);
+    const tagUpdate = existing ? 'verify ' + tagRef + ' ' + existing : 'create ' + tagRef + ' ' + releaseTagObject(name, head);
+    run(['update-ref', '--no-deref', '--stdin'], { input: [
+      'verify refs/heads/' + branch + ' ' + head,
+      'update refs/heads/' + channel + ' ' + head + ' ' + (previous ?? zero),
+      tagUpdate, '',
+    ].join('\n') });
+  }
+
   function remoteKnown(remote) {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/u.test(remote) ||
         !run(['remote']).stdout.trim().split(/\r?\n/u).includes(remote)) {
@@ -312,7 +362,7 @@ export function git({ root, initialization = false, env = process.env }) {
     return { status: 'created', url: createdUrl, base: pr.base, head: pr.head, title: pr.title, body: pr.body };
   }
 
-  function publishRefs(remote, targets) {
+  function publishRefs(remote, targets, { atomic = false } = {}) {
     remoteKnown(remote);
     const protectedTargets = targets
       .filter(({ ref }) => ref.startsWith('refs/heads/'))
@@ -321,7 +371,7 @@ export function git({ root, initialization = false, env = process.env }) {
     if (protectedTargets.length && !isRemoteEmpty(remote)) {
       throw new Error(`远端 ${remote} 非空仓库，禁止直接向 ${protectedTargets.join('、')} 推送；请切换到工作分支后再推送并创建 PR`);
     }
-    const push = run(['push', '--no-follow-tags', '--', remote,
+    const push = run(['push', '--no-follow-tags', ...(atomic ? ['--atomic'] : []), '--', remote,
       ...targets.map(({ ref, expected }) => expected + ':' + ref)], { check: false });
     const actual = remoteRefs(remote, targets.map(({ ref }) => ref));
     const report = targets.map(item => ({ ...item, actual: actual.get(item.ref) ?? null }));
@@ -331,17 +381,17 @@ export function git({ root, initialization = false, env = process.env }) {
     return report;
   }
 
-  function publish(remote, branch, channel, tagName, head, { includeBranch = true } = {}) {
+  function publish(remote, branch, channel, tagName, head) {
+    if (!protectedBranches.has(branch) || !releaseChannels.has(channel)) {
+      throw new Error('发布推送必须从 main 或 master 到 test、beta 或 release');
+    }
     const ref = 'refs/tags/' + tagName;
     const tagOid = oid(ref);
     if (!tagOid || oid(ref + '^{commit}') !== head) throw new Error('标签与待推送源码提交不一致');
-    const pushSourceBranch = includeBranch && branch !== channel &&
-      (!protectedBranches.has(branch) || isRemoteEmpty(remote));
     return publishRefs(remote, [
-      ...(pushSourceBranch ? [{ ref: 'refs/heads/' + branch, expected: head }] : []),
       { ref: 'refs/heads/' + channel, expected: head },
       { ref, expected: tagOid },
-    ]);
+    ], { atomic: true });
   }
 
   async function withLock(callback) {
@@ -351,7 +401,7 @@ export function git({ root, initialization = false, env = process.env }) {
     finally { fs.rmdirSync(directory); }
   }
 
-  return { inspect, inspectShip, inspectBranch, commit, tag, remoteKnown, isRemoteEmpty, assertPushAllowed,
+  return { inspect, inspectShip, inspectBranch, commit, tag, releaseChannelHead, finishRelease, remoteKnown, isRemoteEmpty, assertPushAllowed,
     checkRefFormat: ref => run(['check-ref-format', ref]),
     remoteDefaultBranch, describePullRequest, createPullRequest, publish, withLock, oid, baseline, assertScopeUnstaged,
     inspectBaseline: () => branchPosition(undefined, { baseline: true }),
@@ -370,7 +420,11 @@ export function git({ root, initialization = false, env = process.env }) {
     },
     versionTags: (version, prefix = 'v') => run(['tag', '--list', prefix + version, prefix + version + '-*'])
       .stdout.trim().split(/\r?\n/u).filter(Boolean),
-    unstage: paths => run(['--literal-pathspecs', 'restore', '--staged', '--', ...paths]),
+    unstage(paths) {
+      if (!paths.length) return;
+      const staged = stagedFiles(paths);
+      if (staged.length) run(['--literal-pathspecs', 'restore', '--staged', '--', ...staged]);
+    },
     commitFiles: head => run(['diff-tree', '--no-commit-id', '--name-only', '-z', '-r', head]).stdout.split('\0').filter(Boolean) };
 }
 
