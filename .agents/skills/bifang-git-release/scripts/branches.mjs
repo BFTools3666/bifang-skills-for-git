@@ -64,7 +64,7 @@ function installHook(run, commonDir) {
 }
 
 export function branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, fetchObjects, commonDir }) {
-  function planBranch({ type, date: inputDate, summary = '', remote = 'origin' }) {
+  function planBranch({ type, date: inputDate, summary = '', remote = 'origin', base: requestedBase, sourceHead }) {
     if (!types.has(type)) throw new Error('分支类别须为 feature、fixed 或 reconstructor');
     const date = branchDate(inputDate);
     const slug = String(summary).normalize('NFC').replace(/[^\p{L}\p{M}\p{N}_]+/gu, '-').replace(/^[-_]+|[-_]+$/gu, '');
@@ -74,22 +74,28 @@ export function branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, 
     const branch = [type, date.replaceAll('-', ''), ...(type === 'reconstructor' ? [] : [slug])].join('-');
     run(['check-ref-format', '--branch', branch]);
     const position = inspectBranch();
-    const base = mainBranch(remote);
+    const base = requestedBase ?? mainBranch(remote);
+    if (base !== 'main' && base !== 'master') throw new Error('开发分支来源须为远端 main 或 master');
     const refs = remoteRefs(remote, ['refs/heads/' + base, 'refs/heads/' + branch]);
     const baseHead = refs.get('refs/heads/' + base);
-    if (!baseHead) throw new Error('远端主分支已变化，请重新预览');
+    if (!baseHead || (sourceHead !== undefined && baseHead !== sourceHead)) {
+      throw new Error('远端主分支已变化，请重新预览');
+    }
     if (oid('refs/heads/' + branch) || refs.has('refs/heads/' + branch)) throw new Error('同名分支已存在：' + branch);
-    return { type, date, summary: slug, branch, remote, base, baseHead, position };
+    return { type, date, summary: slug, branch, remote, base, baseHead, position,
+      ...(requestedBase === undefined ? {} : { requestedBase }),
+      ...(sourceHead === undefined ? {} : { sourceHead }) };
   }
   function createBranch(plan) {
-    const current = planBranch(plan);
+    const current = planBranch({ ...plan, base: plan.requestedBase });
     if (current.branch !== plan.branch || current.base !== plan.base || current.baseHead !== plan.baseHead ||
         current.position.branch !== plan.position.branch || current.position.head !== plan.position.head) {
       throw new Error('分支创建预览已变化，请重新预览');
     }
     fetchObjects(plan.remote, [plan.baseHead]);
     installHook(run, commonDir);
-    run(['switch', '--no-track', '-c', plan.branch, plan.baseHead]);
+    run(['switch', '--no-overwrite-ignore', '--no-track', '-c', plan.branch, plan.baseHead]);
+    if (plan.sourceHead !== undefined) return { ...current, head: inspectBranch(plan.branch).head };
     try {
       run(['pull', '--ff-only', '--no-rebase', '--no-tags', '--', plan.remote, 'refs/heads/' + plan.base]);
       return { ...current, head: inspectBranch(plan.branch).head };

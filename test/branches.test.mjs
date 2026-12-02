@@ -62,6 +62,8 @@ test('classified branch pulls remote primary, retains existing hooks, and descri
   run(bob, 'push', 'origin', base);
   const pr = driver.describePullRequest('origin', { branch: created.branch, head: featureHead, body: '用户可以导出明细。' });
   assert.deepEqual(pr.files, ['A\texport']);
+  assert.deepEqual(driver.branchChanges(pr.baseHead, featureHead, { fromMergeBase: true }), ['export']);
+  assert.equal(driver.branchChanges(pr.baseHead, featureHead), null);
   assert.equal(pr.commits.length, 1);
   assert.match(pr.title, /^feat: 支持导出$/u);
   assert.match(pr.body, /用户可以导出明细。/u);
@@ -170,4 +172,154 @@ test('remote deletion is atomic when another developer advances a branch during 
   assert.ok(run(root, 'ls-remote', 'origin', 'refs/heads/merged-a'));
   assert.ok(run(root, 'branch', '--list', 'merged-a'));
   assert.ok(run(root, 'branch', '--list', 'merged-b'));
+});
+
+test('release publishes the exact remote master to each selected channel and keeps unrelated branches', t => {
+  const { root, bob, driver, write, run, base } = fixture(t);
+  const initial = run(root, 'rev-parse', base);
+  run(root, 'switch', '-c', 'feature-local');
+  const feature = write(root, 'feature', 'Unmerged feature');
+  const remoteHead = write(bob, 'remote-change', 'A merged change');
+  run(bob, 'push', 'origin', base);
+  const source = driver.releaseSource();
+  assert.deepEqual(source, { remote: 'origin', branch: 'master', head: remoteHead });
+  assert.equal(run(root, 'rev-parse', 'HEAD'), feature);
+  assert.equal(run(root, 'rev-parse', base), initial);
+  assert.deepEqual(driver.syncReleaseSource(source), { branch: 'master', head: remoteHead });
+  for (const channel of ['test', 'beta', 'release']) {
+    const tag = 'v1.2.3-' + channel;
+    const preview = driver.planReleaseRefs(source, channel, tag);
+    const published = driver.publishRelease(source, channel, tag, preview);
+    assert.equal(published.remoteSourceHead, remoteHead);
+    assert.deepEqual(published.refs, ['refs/heads/' + channel, 'refs/tags/' + tag]
+      .map(ref => ({ ref, expected: remoteHead, actual: remoteHead })));
+    assert.equal(run(root, 'rev-parse', channel, tag), remoteHead + '\n' + remoteHead);
+    assert.equal(run(root, 'status', '--porcelain'), '');
+  }
+  assert.equal(run(root, 'rev-parse', 'feature-local'), feature);
+  assert.equal(run(root, 'rev-parse', 'origin/master'), remoteHead);
+  assert.equal(run(bob, 'rev-parse', base), remoteHead);
+  run(root, 'switch', '--detach', 'v1.2.3-release');
+  assert.deepEqual(driver.inspectTaggedSource('v1.2.3-release'), { branch: null, head: remoteHead, tagged: remoteHead });
+});
+
+test('a fix branch uses the exact selected remote primary even when the default points elsewhere', t => {
+  const { root, bob, driver, write, run, base } = fixture(t, 'main');
+  run(bob, 'switch', '-c', 'master');
+  const master = write(bob, 'master', 'Master has another change');
+  run(bob, 'push', 'origin', 'master');
+  const source = driver.releaseSource('origin', 'master');
+  assert.equal(source.head, master);
+  const request = { type: 'fixed', summary: 'release-check', date: '2026-12-01', remote: source.remote,
+    base: source.branch, sourceHead: source.head };
+  const preview = driver.planBranch(request);
+  const fixed = driver.createBranch(preview);
+  assert.equal(fixed.head, master);
+  assert.equal(fixed.base, 'master');
+  assert.equal(run(root, 'branch', '--show-current'), 'fixed-20261201-release-check');
+  assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/' + fixed.branch), '');
+  assert.throws(() => driver.planBranch(request), /同名分支/u);
+  const newPreview = driver.planBranch({ ...request, summary: 'other-check' });
+  write(bob, 'ahead', 'Master moved while preparing release');
+  run(bob, 'push', 'origin', 'master');
+  assert.throws(() => driver.createBranch(newPreview), /远端主分支已变化/u);
+  assert.equal(run(root, 'branch', '--list', newPreview.branch), '');
+  assert.notEqual(run(root, 'rev-parse', base), master);
+});
+
+test('release reuses an annotated remote tag byte for byte and rejects tags on other commits', t => {
+  const { root, bob, driver, write, run, base } = fixture(t, 'main');
+  const oldHead = run(root, 'rev-parse', base);
+  const head = write(bob, 'ready', 'Ready for beta');
+  run(bob, 'tag', '-a', '-m', 'Release announcement', 'v1.2.3-beta');
+  run(bob, 'tag', 'other', oldHead);
+  run(bob, 'push', 'origin', base, 'refs/tags/v1.2.3-beta', 'refs/tags/other');
+  const source = driver.releaseSource('origin');
+  driver.syncReleaseSource(source);
+  assert.throws(() => driver.planReleaseRefs(source, 'beta', 'other'), /同名标签/u);
+  const preview = driver.planReleaseRefs(source, 'beta', 'v1.2.3-beta');
+  const tagObject = run(bob, 'rev-parse', 'refs/tags/v1.2.3-beta');
+  assert.equal(preview.localTag, null);
+  assert.equal(preview.remoteTag, tagObject);
+  driver.publishRelease(source, 'beta', 'v1.2.3-beta', preview);
+  assert.equal(run(root, 'rev-parse', 'refs/tags/v1.2.3-beta'), tagObject);
+  assert.equal(run(root, 'rev-parse', 'refs/heads/beta'), head);
+});
+
+test('ordinary local commits and an untagged legacy remote channel stay protected', t => {
+  const { root, bob, driver, write, run, base } = fixture(t, 'main');
+  const initial = run(root, 'rev-parse', base);
+  const user = write(root, 'unmerged', 'A local application change');
+  let source = driver.releaseSource('origin');
+  assert.throws(() => driver.syncReleaseSource(source), /尚未合入/u);
+  assert.equal(run(root, 'rev-parse', base), user);
+  run(root, 'switch', '-c', 'fix-backup');
+  run(root, 'branch', '-f', base, initial);
+  run(root, 'switch', base);
+  fs.mkdirSync(path.join(root, '.harness'));
+  const oldTag = 'v1.1.0';
+  const legacy = write(root, '.harness/release-context.json', JSON.stringify({ schemaVersion: 2,
+    branch: base, channel: 'release', tag: oldTag, sourceHead: initial }));
+  // Use the exact legacy release commit subject with the checked-in context and a preserved tag.
+  run(root, 'commit', '--amend', '-m', 'chore(release): 发布 v1.1.0');
+  const release = run(root, 'rev-parse', 'HEAD');
+  assert.notEqual(release, legacy);
+  run(root, 'tag', '-a', '-m', 'Old release', oldTag);
+  run(root, 'branch', 'release');
+  run(root, 'push', 'origin', 'release');
+  const nextHead = write(bob, 'merged', 'A merged feature');
+  run(bob, 'push', 'origin', base);
+  source = driver.releaseSource('origin');
+  assert.throws(() => driver.planReleaseRefs(source, 'release', 'v1.2.0'), /远端渠道分支无法快进/u);
+  assert.equal(run(root, 'rev-parse', 'release'), release);
+  run(root, 'push', 'origin', 'refs/tags/' + oldTag);
+  const preview = driver.planReleaseRefs(source, 'release', 'v1.2.0');
+  driver.syncReleaseSource(source);
+  driver.publishRelease(source, 'release', 'v1.2.0', preview);
+  assert.equal(run(root, 'rev-parse', base), nextHead);
+  assert.equal(run(root, 'rev-parse', 'release'), nextHead);
+  assert.equal(run(root, 'rev-parse', oldTag + '^{commit}'), release);
+  assert.equal(run(root, 'rev-parse', 'fix-backup'), user);
+  assert.equal(run(root, 'ls-remote', 'origin', 'refs/tags/' + oldTag + '^{}').split(/\s/u)[0], release);
+});
+
+test('a concurrent channel advance rejects the atomic push and leaves the local and remote tag absent', t => {
+  const { env, root, bob, driver, write, run, base } = fixture(t, 'main');
+  const initial = run(root, 'rev-parse', base);
+  run(root, 'branch', 'beta');
+  run(root, 'push', 'origin', 'beta');
+  const head = write(bob, 'ready', 'Merged into main');
+  run(bob, 'push', 'origin', base);
+  run(bob, 'switch', '-c', 'concurrent', initial);
+  const concurrentHead = write(bob, 'other-release', 'Concurrent release update');
+  const source = driver.releaseSource('origin');
+  const preview = driver.planReleaseRefs(source, 'beta', 'v1.2.3-beta');
+  driver.syncReleaseSource(source);
+  const hook = path.join(root, '.git', 'hooks', 'pre-push');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  env.BIFANG_TEST_PEER = bob;
+  fs.writeFileSync(hook, '#!/bin/sh\nexec git -C "$BIFANG_TEST_PEER" push origin HEAD:refs/heads/beta\n', { mode: 0o755 });
+  assert.throws(() => driver.publishRelease(source, 'beta', 'v1.2.3-beta', preview), /远端引用未完全对齐/u);
+  assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/beta').split(/\s/u)[0], concurrentHead);
+  assert.equal(run(root, 'ls-remote', 'origin', 'refs/tags/v1.2.3-beta'), '');
+  assert.equal(run(root, 'rev-parse', 'refs/heads/beta'), initial);
+  assert.equal(run(root, 'tag', '--list', 'v1.2.3-beta'), '');
+  assert.equal(run(root, 'rev-parse', base), head);
+});
+
+test('reports primary advancing during push without changing which checked commit is tagged', t => {
+  const { env, root, bob, driver, write, run, base } = fixture(t, 'main');
+  const source = driver.releaseSource('origin');
+  const next = write(bob, 'late', 'A concurrent merge');
+  const preview = driver.planReleaseRefs(source, 'test', 'v1.2.3-test');
+  driver.syncReleaseSource(source);
+  const hook = path.join(root, '.git', 'hooks', 'pre-push');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  env.BIFANG_TEST_PEER = bob;
+  fs.writeFileSync(hook, '#!/bin/sh\nexec git -C "$BIFANG_TEST_PEER" push origin main\n', { mode: 0o755 });
+  const published = driver.publishRelease(source, 'test', 'v1.2.3-test', preview);
+  assert.equal(published.remoteSourceHead, next);
+  assert.equal(run(root, 'rev-parse', base, 'test', 'v1.2.3-test'), [source.head, source.head, source.head].join('\n'));
+  assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/main').split(/\s/u)[0], next);
+  assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/test').split(/\s/u)[0], source.head);
 });
