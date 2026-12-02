@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { branchDriver, branchType } from './branches.mjs';
+import { branchDriver, branchType, primaryMergePrefix, refreshOwnedBranchHooks } from './branches.mjs';
 import { cleanupDriver } from '../../bifang-git-cleanup/scripts/cleanup.mjs';
 import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGit, validateCommitMessage } from '../../desktop-configure-git-commits/scripts/configure_git_commit.mjs';
 
@@ -244,8 +244,9 @@ export function git({ root, initialization = false, env = process.env }) {
     }
   }
 
-  function resolveRemote(input) {
-    const remotes = run(['remote']).stdout.trim().split(/\r?\n/u).filter(Boolean);
+  const remoteNames = () => run(['remote']).stdout.trim().split(/\r?\n/u).filter(Boolean);
+
+  function resolveRemote(input, remotes = remoteNames()) {
     const remote = input ?? (remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0] : undefined);
     remoteKnown(remote);
     return remote;
@@ -275,11 +276,10 @@ export function git({ root, initialization = false, env = process.env }) {
   }
   const remoteRefs = (remote, refs) => queryRemoteRefs(remote, refs, ['--refs']);
 
-  function remoteDefaultBranch(remote) {
+  function remoteDefaultBranch(remote, heads = remoteRefs(remote, ['refs/heads/*'])) {
     remoteKnown(remote);
     const symref = run(['ls-remote', '--symref', '--', remote, 'HEAD'], { check: false }).stdout.trim();
     const match = symref.match(/^ref:\s+refs\/heads\/([^\s]+)\tHEAD$/mu);
-    const heads = remoteRefs(remote, ['refs/heads/*']);
     if (match && heads.has('refs/heads/' + match[1])) return match[1];
     for (const candidate of ['main', 'master']) {
       if (heads.has('refs/heads/' + candidate)) return candidate;
@@ -325,9 +325,50 @@ export function git({ root, initialization = false, env = process.env }) {
 
   function directRef(ref) {
     if (run(['symbolic-ref', '--quiet', ref], { check: false }).returncode === 0) {
-      throw new Error('发布需要直接 Git 引用：' + ref);
+      throw new Error('Git 操作需要直接引用，当前为符号引用：' + ref);
     }
     return oid(ref);
+  }
+
+  function fetchTrackingBranch(remote, branch) {
+    const tracking = 'refs/remotes/' + remote + '/' + branch;
+    // 更新符号跟踪引用可能移动被检出的本地分支。
+    directRef(tracking);
+    run(['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--', remote, '+refs/heads/' + branch + ':' + tracking]);
+    return directRef(tracking);
+  }
+
+  function syncPrimary({ remote: requestedRemote, base: requestedBase }) {
+    if (requestedBase !== undefined && !protectedBranches.has(requestedBase)) throw new Error('开发来源须为远端 main 或 master');
+    const initial = branchPosition(undefined, { baseline: true });
+    const remotes = remoteNames();
+    if (requestedRemote === undefined && !remotes.length) return { status: 'no-remote', ...initial };
+    const remote = resolveRemote(requestedRemote, remotes);
+    const heads = remoteRefs(remote, ['refs/heads/main', 'refs/heads/master']);
+    if (!heads.size && isRemoteEmpty(remote)) return { status: 'empty-remote', ...initial, remote };
+    const base = requestedBase ?? remoteDefaultBranch(remote, heads);
+    if (!heads.has('refs/heads/' + base)) throw new Error('远端不存在所选 main 或 master：' + (base ?? remote));
+    const baseHead = fetchTrackingBranch(remote, base);
+    if (!baseHead) throw new Error('无法获取远端主分支提交：' + remote + '/' + base);
+    const current = branchPosition(undefined, { baseline: true });
+    if (current.branch !== initial.branch || current.head !== initial.head) throw new Error('本地分支或提交在同步时发生变化，请重试');
+    const details = { ...current, remote, base, baseHead };
+    if (current.head && ancestorOf(baseHead, current.head)) return { status: 'up-to-date', ...details };
+    if (run(['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']).stdout) {
+      throw new Error('同步主分支需要干净的工作区，请保留并处理已有改动后重试');
+    }
+    const fastForwardOnly = protectedBranches.has(current.branch);
+    if (!fastForwardOnly && current.head && !ancestorOf(current.head, baseHead)) refreshOwnedBranchHooks(repo.commonDir);
+    // 仓库保存的合并策略可能忽略远端内容，这次合并使用 Git 的默认策略。
+    const configIndex = Number(env.GIT_CONFIG_COUNT ?? 0);
+    const mergeEnvironment = { ...env, GIT_CONFIG_COUNT: String(configIndex + 1),
+      ['GIT_CONFIG_KEY_' + configIndex]: 'branch.' + current.branch + '.mergeOptions',
+      ['GIT_CONFIG_VALUE_' + configIndex]: '' };
+    run(['--no-replace-objects', 'merge', fastForwardOnly ? '--ff-only' : '--ff', '--no-edit', '--no-autostash', '--no-squash', '--commit',
+      '--no-overwrite-ignore', '-m', primaryMergePrefix + remote + '/' + base, baseHead], { env: mergeEnvironment });
+    const { branch, head } = branchPosition(undefined, { baseline: true });
+    if (branch !== current.branch || !head || !ancestorOf(baseHead, head)) throw new Error('同步后无法确认本地分支包含远端主分支提交');
+    return { status: 'synchronized', ...details, head };
   }
 
   function releaseSource(inputRemote, inputBranch) {
@@ -401,9 +442,7 @@ export function git({ root, initialization = false, env = process.env }) {
     if (!canAdvanceReleaseRef(previous, head, { branch })) {
       throw new Error('本地 ' + branch + ' 包含尚未合入远端的提交；请通过工作分支处理后重新发布');
     }
-    const tracking = 'refs/remotes/' + remote + '/' + branch;
-    run(['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--', remote, '+' + ref + ':' + tracking]);
-    if (oid(tracking) !== head) throw new Error('远端发布来源已变化，请重新预览');
+    if (fetchTrackingBranch(remote, branch) !== head) throw new Error('远端发布来源已变化，请重新预览');
     if (!previous) {
       run(['switch', '--no-overwrite-ignore', '--no-track', '-c', branch, head]);
     } else if (ancestorOf(previous, head)) {
@@ -466,7 +505,8 @@ export function git({ root, initialization = false, env = process.env }) {
       .stdout.trim().split(/\r?\n/u).filter(Boolean);
     const type = branchType(branch);
     const prefix = { feature: 'feat', fixed: 'fix', reconstructor: 'refactor' }[type];
-    const firstSubject = commits[0]?.replace(/^[a-f0-9]+\s+/u, '') || branch;
+    const firstSubject = commits.map(line => line.replace(/^[a-f0-9]+\s+/u, ''))
+      .find(subject => !subject.startsWith(primaryMergePrefix)) ?? branch;
     const description = title?.trim() || firstSubject;
     const prTitle = prefix && !new RegExp('^' + prefix + '(?:\\([^)]*\\))?!?:\\s', 'u').test(description)
       ? prefix + ': ' + description : description;
@@ -656,7 +696,7 @@ export function git({ root, initialization = false, env = process.env }) {
     inspect, inspectShip, inspectTaggedSource, inspectBranch, commit, tag, releaseChannelHead, finishRelease, remoteKnown, isRemoteEmpty, assertPushAllowed,
     checkRefFormat: ref => run(['check-ref-format', ref]),
     remoteDefaultBranch, resolveRemote, describePullRequest, createPullRequest, publish, releaseSource, syncReleaseSource, planReleaseRefs, publishRelease,
-    withLock, oid, baseline, assertScopeUnstaged,
+    withLock, oid, baseline, assertScopeUnstaged, syncPrimary,
     inspectBaseline: () => branchPosition(undefined, { baseline: true }),
     baselineFiles, changedBaselinePaths,
     readCommitted: (head, file) => run(['show', head + ':' + file]).stdout,

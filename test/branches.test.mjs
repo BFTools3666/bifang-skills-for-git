@@ -94,6 +94,101 @@ test('branch classification corrects a copied trailer, preserves body examples a
   assert.equal(run(root, 'rev-parse', 'HEAD'), head);
 });
 
+test('sync folds the latest remote master into an existing classified branch without treating the merge as a feature', t => {
+  const { root, driver, run, write, bob, base } = fixture(t);
+  const { branch } = driver.createBranch(driver.planBranch({ type: 'feature', summary: 'export', date: '2026-12-01' }));
+  const head = write(root, 'export', 'Support exports');
+  const ownedHook = ['bifang-classify-commit', 'hooks/prepare-commit-msg'].map(file => path.join(root, '.git', file)).find(fs.existsSync);
+  const currentHook = fs.readFileSync(ownedHook, 'utf8');
+  fs.writeFileSync(ownedHook, '#!/bin/sh\n' + currentHook.slice(currentHook.indexOf('branch=$(')));
+  const oldFetchHead = run(root, 'rev-parse', 'FETCH_HEAD');
+  const upstream = write(bob, 'remote', 'Fix other behavior');
+  run(bob, 'push', 'origin', base);
+  const work = path.join(root, 'unfinished');
+  fs.writeFileSync(work, 'keep my unsaved work');
+  assert.throws(() => driver.syncPrimary({}), /需要干净的工作区/u);
+  assert.equal(run(root, 'rev-parse', 'HEAD'), head);
+  assert.equal(run(root, 'rev-parse', 'origin/master'), upstream);
+  assert.equal(fs.readFileSync(work, 'utf8'), 'keep my unsaved work');
+  fs.unlinkSync(work);
+  const mergeConfig = 'branch.' + branch + '.mergeOptions';
+  const customMerge = '--squash --no-commit -s ours';
+  run(root, 'config', mergeConfig, customMerge);
+  const result = driver.syncPrimary({});
+  assert.deepEqual(result, { status: 'synchronized', branch, remote: 'origin', base, baseHead: upstream,
+    head: run(root, 'rev-parse', 'HEAD') });
+  assert.deepEqual(run(root, 'show', '-s', '--format=%P').split(' '), [head, upstream]);
+  assert.equal(fs.readFileSync(path.join(root, 'remote'), 'utf8'), 'Fix other behavior');
+  assert.equal(run(root, 'config', '--get', mergeConfig), customMerge);
+  assert.equal(run(root, 'rev-parse', 'FETCH_HEAD'), oldFetchHead);
+  assert.doesNotMatch(run(root, 'log', '-1', '--format=%B'), /Bifang-Change-Type/u);
+  assert.equal(fs.readFileSync(ownedHook, 'utf8'), currentHook);
+  const pr = driver.describePullRequest('origin', result);
+  assert.equal(pr.title, 'feat: Support exports');
+  assert.deepEqual(pr.files, ['A\texport']);
+  assert.match(pr.body, /同步远端主分支 origin\/master/u);
+  fs.writeFileSync(work, 'still in progress');
+  assert.deepEqual(driver.syncPrimary({}), { ...result, status: 'up-to-date' });
+  assert.equal(fs.readFileSync(work, 'utf8'), 'still in progress');
+});
+
+test('sync fast-forwards protected branches and preserves local history and merge conflict state', t => {
+  const { root, driver, run, write, bob, base } = fixture(t, 'main');
+  const upstream = write(bob, 'fast-forward', 'Advance main');
+  run(bob, 'push', 'origin', base);
+  assert.equal(driver.syncPrimary({}).head, upstream);
+  const { branch } = driver.createBranch(driver.planBranch({ type: 'fixed', summary: 'conflict', date: '2026-12-01' }));
+  run(root, 'switch', base);
+  const local = write(root, 'initial', 'Local edit');
+  const later = write(bob, 'initial', 'Remote edit');
+  run(bob, 'push', 'origin', base);
+  assert.throws(() => driver.syncPrimary({}), /--ff-only/u);
+  assert.equal(run(root, 'rev-parse', 'HEAD'), local);
+  assert.equal(run(root, 'status', '--porcelain'), '');
+  run(root, 'switch', branch);
+  run(root, 'merge', '--ff-only', base);
+  assert.throws(() => driver.syncPrimary({}), /Merge conflict/u);
+  assert.equal(run(root, 'rev-parse', 'HEAD'), local);
+  assert.equal(run(root, 'rev-parse', 'MERGE_HEAD'), later);
+  assert.match(run(root, 'status', '--porcelain'), /^UU initial$/u);
+  fs.writeFileSync(path.join(root, 'initial'), 'Resolved remote and local edits');
+  run(root, 'add', '--', 'initial');
+  run(root, '-c', 'core.editor=true', 'merge', '--continue');
+  assert.match(run(root, 'log', '-1', '--format=%s'), /^同步远端主分支 origin\/main$/u);
+  assert.doesNotMatch(run(root, 'log', '-1', '--format=%B'), /Bifang-Change-Type/u);
+});
+
+test('sync reports an unconfigured or empty remote and rejects missing or unreachable primary branches', t => {
+  const { scratch, root, driver, run, bob } = fixture(t);
+  run(root, 'remote', 'remove', 'origin');
+  assert.equal(driver.syncPrimary({}).status, 'no-remote');
+  const remote = path.join(scratch, 'empty.git');
+  run(root, 'init', '--bare', '--template=', '--initial-branch=main', remote);
+  run(root, 'remote', 'add', 'upstream', remote);
+  assert.equal(driver.syncPrimary({}).status, 'empty-remote');
+  run(bob, 'push', remote, 'HEAD:refs/heads/experiment');
+  assert.throws(() => driver.syncPrimary({}), /远端不存在所选 main 或 master/u);
+  run(bob, 'push', remote, 'HEAD:refs/heads/master');
+  assert.throws(() => driver.syncPrimary({ base: 'main' }), /远端不存在所选 main 或 master：main/u);
+  run(root, 'remote', 'add', 'unreachable', path.join(scratch, 'missing.git'));
+  assert.throws(() => driver.syncPrimary({}), /显式指定已配置/u);
+  assert.throws(() => driver.syncPrimary({ remote: 'unreachable' }), /ls-remote.*failed/u);
+  assert.equal(driver.syncPrimary({ remote: 'upstream', base: 'master' }).status, 'up-to-date');
+});
+
+test('sync refuses a symbolic tracking ref before it can change the local primary', t => {
+  const { root, driver, run, write, bob, base } = fixture(t, 'main');
+  const tracking = 'refs/remotes/origin/main';
+  const head = run(root, 'rev-parse', 'HEAD');
+  run(root, 'symbolic-ref', tracking, 'refs/heads/main');
+  write(bob, 'upstream', 'Advance main');
+  run(bob, 'push', 'origin', base);
+  assert.throws(() => driver.syncPrimary({}), /当前为符号引用：refs\/remotes\/origin\/main/u);
+  assert.equal(run(root, 'rev-parse', 'HEAD'), head);
+  assert.equal(run(root, 'symbolic-ref', tracking), 'refs/heads/main');
+  assert.equal(run(root, 'status', '--porcelain'), '');
+});
+
 test('cleanup compares reviewed tips, keeps dirty/occupied and divergent branches, and proves exact squash PR before deletion', t => {
   const { scratch, env, root, bob, driver, write, run, base } = fixture(t, 'main');
   for (const branch of ['integrated', 'changed', 'mismatched', 'local-only', 'work/held', 'release', 'billing_server/beta', 'billing_server/release', 'cross-fork']) run(root, 'branch', branch);

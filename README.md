@@ -4,6 +4,7 @@
 
 - [`git.commits`](.agents/skills/desktop-configure-git-commits/SKILL.md) 提供仓库级提交身份、提交模板与中文提交消息校验。提交消息校验脚本可直接使用。
 - [`git.release`](.agents/skills/bifang-git-release/SKILL.md) 为 Harness 下游项目提供基线提交、需求/修复/重构分类建分支、同步主分支与推送并创建或更新 PR，并配合发布流程管理标签、目标分支及远端引用复核。下游项目的非空远端禁止直推 `main` 或 `master`，PR 描述本次改动内容。
+  用户说「提交」时，提交本轮改动，门禁通过后直接推送工作分支并创建或更新 PR。已有本地提交时从推送继续。「仅本地提交」在本地提交后结束。
 
 - [`git.cleanup`](.agents/skills/bifang-git-cleanup/SKILL.md) 预览并删除已完整合入远端主分支且没有独立改动的本地及远端分支。
 

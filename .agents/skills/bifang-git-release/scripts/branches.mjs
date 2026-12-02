@@ -17,7 +17,9 @@ function branchDate(value) {
   return date;
 }
 
-const hookScript = `#!/bin/sh
+export const primaryMergePrefix = '同步远端主分支 ';
+
+const previousHookScript = `#!/bin/sh
 branch=$(git symbolic-ref -q --short HEAD) || exit 0
 date_pattern='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
 case "$branch" in
@@ -33,6 +35,36 @@ fi
 exec git -c trailer.separators=: interpret-trailers --no-divider --in-place --if-exists replace --if-missing add --trailer "Bifang-Change-Type: $type" -- "$1"
 `;
 
+const hookScript = previousHookScript.replace('#!/bin/sh\n', `#!/bin/sh
+if [ "$2" = merge ]; then
+  IFS= read -r subject < "$1" || :
+  case "$subject" in
+    "${primaryMergePrefix}"*) exit 0 ;;
+  esac
+fi
+`);
+
+function updateOwnedHook(file) {
+  const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!entry?.isFile() || fs.readFileSync(file, 'utf8') !== previousHookScript) return;
+  const directory = fs.mkdtempSync(path.join(path.dirname(file), '.bifang-hook-'));
+  try {
+    const next = path.join(directory, 'prepare-commit-msg');
+    fs.writeFileSync(next, hookScript, { mode: entry.mode & 0o777 });
+    fs.renameSync(next, file);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+export function refreshOwnedBranchHooks(commonDir) {
+  updateOwnedHook(path.join(commonDir, 'bifang-classify-commit'));
+  const hooks = path.join(commonDir, 'hooks');
+  if (fs.lstatSync(hooks, { throwIfNoEntry: false })?.isDirectory()) {
+    updateOwnedHook(path.join(hooks, 'prepare-commit-msg'));
+  }
+}
+
 function installHook(run, commonDir) {
   const command = 'sh "$(git rev-parse --git-common-dir)/bifang-classify-commit"';
   const prefix = 'hook.bifang-classify-change.';
@@ -42,7 +74,7 @@ function installHook(run, commonDir) {
   const file = supportsConfig ? path.join(commonDir, 'bifang-classify-commit') :
     run(['rev-parse', '--path-format=absolute', '--git-path', 'hooks/prepare-commit-msg']).stdout.trimEnd();
   const existing = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (existing && (!existing.isFile() || fs.readFileSync(file, 'utf8') !== hookScript)) {
+  if (existing && (!existing.isFile() || ![hookScript, previousHookScript].includes(fs.readFileSync(file, 'utf8')))) {
     throw new Error('已有提交 hook，已保留原文件；请使用支持配置式 hook 的 Git 2.54 或以上版本以并存分类 hook');
   }
   if (supportsConfig) {
@@ -56,7 +88,7 @@ function installHook(run, commonDir) {
   if (!existing) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, hookScript, { flag: 'wx', mode: 0o755 });
-  }
+  } else updateOwnedHook(file);
   if (supportsConfig) {
     run(['config', '--local', prefix + 'command', command]);
     run(['config', '--local', key, 'prepare-commit-msg']);
