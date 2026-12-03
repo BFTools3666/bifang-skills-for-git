@@ -17,7 +17,7 @@ description: 仅在用户明确要求配置 Git，或下一步将实际创建提
 
 ## 工作流程
 
-1. 先确认用户已明确要求配置 Git，或已授权流程的下一步将实际运行 `git commit`；否则停止且不读取或设置提交模板配置。满足触发条件后，读取项目 `AGENTS.md`、当前 Git 状态和本次变更事实，确认传入目录的规范化路径恰好等于 `git rev-parse --show-toplevel`（Monorepo 场景传入 Workspace 根目录，存量独立仓传入项目根）。非顶层目录、裸仓库和父仓库外溢都停止处理。
+1. 先确认用户已明确要求配置 Git，或已授权流程的下一步将实际运行 `git commit`。触发条件未满足时停止本流程。满足条件后，确认传入目录的规范化路径恰好等于 `git rev-parse --show-toplevel`。Monorepo 传入 Workspace 根，分仓 Workspace 成员和独立仓传入各自的 Git 根。遇到非顶层目录、裸仓库或父仓库外溢时停止处理。核对当前 Git 状态和本次变更事实。在 Workspace 中，从 Workspace 根的 `AGENTS.md` 读取共用规则及本次路径适用的规则。独立项目沿用已有的 `AGENTS.md`，该文件缺失时读取项目的 `docs/AGENT_POLICY.md`（如有）。
 2. 实际提交前先运行身份只读报告。若 `user.name` 与 `user.email` 已经有效生效，无论来自 local/global/conditional 配置都原样保留；不得为了统一格式创建 local 覆盖。任一字段缺失时，由 Agent 从宿主账户读取设备用户名（POSIX 使用 `id -un`，Windows PowerShell 使用 `[Environment]::UserName`）：安全 ASCII 英文用户名直接使用，非英文值先由 Agent 翻译并归一化为单一 ASCII username/slug；本 Skill 不实现、猜测或调用固定翻译算法。只把该单一值传给 bootstrap，脚本从同一输入确定派生 `user.name = <asciiDeviceUsername>` 与 `user.email = <asciiDeviceUsername>@gmail.com`，并只为缺失字段执行 `git config --local`，然后独立检查并返回 scope/origin/derivation：
 
    ```text
