@@ -72,7 +72,7 @@ function installHook(run, commonDir) {
   const probe = run(['-c', key + '=prepare-commit-msg', '-c', prefix + 'command=true', 'hook', 'list', 'prepare-commit-msg'], { check: false });
   const supportsConfig = probe.returncode === 0 && probe.stdout.split(/\r?\n/u).includes('bifang-classify-change');
   const file = supportsConfig ? path.join(commonDir, 'bifang-classify-commit') :
-    run(['rev-parse', '--path-format=absolute', '--git-path', 'hooks/prepare-commit-msg']).stdout.trimEnd();
+    path.resolve(run(['rev-parse', '--path-format=absolute', '--git-path', 'hooks/prepare-commit-msg']).stdout.trimEnd());
   const existing = fs.lstatSync(file, { throwIfNoEntry: false });
   if (existing && (!existing.isFile() || ![hookScript, previousHookScript].includes(fs.readFileSync(file, 'utf8')))) {
     throw new Error('已有提交 hook，已保留原文件；请使用支持配置式 hook 的 Git 2.54 或以上版本以并存分类 hook');

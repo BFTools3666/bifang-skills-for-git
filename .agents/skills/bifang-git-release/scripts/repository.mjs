@@ -9,6 +9,7 @@ import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGi
 
 const protectedBranches = new Set(['main', 'master']);
 const releaseChannels = new Set(['test', 'beta', 'release']);
+const exactPathCase = ['-c', 'core.ignorecase=false'];
 
 /** 去掉会把命令重定向到其他仓库的 GIT_* 变量。 */
 function isolatedEnvironment(env = process.env) {
@@ -135,16 +136,75 @@ export function git({ root, initialization = false, env = process.env }) {
     return oid('HEAD');
   }
 
-  function filesInScope(args, paths) {
-    return run(['--literal-pathspecs', ...args, '--', ...paths]).stdout.split('\0').filter(Boolean);
+  function commitCaseSensitiveBaseline(paths, message, { head, branch }, caseRemovedPaths) {
+    if (!head) throw new Error('区分文件名大小写的基线需要已有 Git 提交');
+    if (!caseRemovedPaths?.length || caseRemovedPaths.some(file => !paths.includes(file))) {
+      throw new Error('区分文件名大小写的基线需要所选路径中的旧文件名');
+    }
+    validateCommitMessage(message);
+    const ref = 'refs/heads/' + branch;
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'bifang-git-case-index-'));
+    try {
+      const format = run(['rev-parse', '--show-object-format']).stdout.trim();
+      const objects = run(['rev-parse', '--path-format=absolute', '--git-path', 'objects']).stdout.trimEnd();
+      const hooks = run(['rev-parse', '--path-format=absolute', '--git-path', 'hooks']).stdout.trimEnd();
+      const environment = isolatedEnvironment(env);
+      run(['init', '--bare', '--template=', '--object-format=' + format, temporary], { env: environment });
+      const ownedHook = 'bifang-classify-commit';
+      const hookFile = path.join(repo.commonDir, ownedHook);
+      if (fs.lstatSync(hookFile, { throwIfNoEntry: false })?.isFile()) {
+        fs.copyFileSync(hookFile, path.join(temporary, ownedHook));
+      }
+      const args = ['--git-dir=' + temporary, '--work-tree=' + repo.root,
+        '-c', 'include.path=' + path.join(repo.commonDir, 'config'), '-c', 'core.bare=false',
+        '-c', 'core.hooksPath=' + hooks, ...exactPathCase, '--literal-pathspecs'];
+      const prepare = (...command) => run([...args, ...command], { env: { ...environment, GIT_OBJECT_DIRECTORY: objects } }).stdout.trimEnd();
+      prepare('symbolic-ref', 'HEAD', ref);
+      prepare('update-ref', ref, head);
+      prepare('read-tree', head);
+      // On a case-insensitive filesystem, the deleted spelling still opens the new file.
+      prepare('update-index', '--force-remove', '--', ...caseRemovedPaths);
+      prepare('add', '--', ...paths.filter(file => !caseRemovedPaths.includes(file)));
+      const tree = prepare('write-tree');
+      // commit --only rereads that spelling. Commit the private index against the reviewed parent instead.
+      prepare('commit', '-m', message);
+      const next = prepare('rev-parse', '--verify', ref + '^{commit}');
+      if (prepare('rev-parse', '--verify', next + '^{tree}') !== tree) {
+        throw new Error('提交 hook 更改了已审阅的 Workspace 基线文件，暂存区未被修改');
+      }
+      if (prepare('rev-parse', '--verify', next + '^') !== head || run(['symbolic-ref', '--quiet', 'HEAD']).stdout.trim() !== ref) {
+        throw new Error('Workspace 基线分支已变化，暂存区未被修改，请重新预览');
+      }
+      try {
+        run(['update-ref', '--no-deref', '-m', 'commit: ' + message, ref, next, head]);
+      } catch (error) {
+        throw new Error('无法更新已审阅的 Workspace 分支，暂存区未被修改：' + error.message, { cause: error });
+      }
+      try {
+        if (run(['symbolic-ref', '--quiet', 'HEAD']).stdout.trim() !== ref || oid('HEAD') !== next) throw new Error('当前分支已变化');
+        // A two-tree merge updates the real index under Git's lock and preserves unrelated staged changes.
+        run([...exactPathCase, 'read-tree', '-i', '-m', head, next]);
+      } catch (error) {
+        throw new Error('Workspace 基线已提交至 ' + next + '，请核对暂存区：' + error.message, { cause: error });
+      }
+      return next;
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true });
+    }
   }
 
-  function stagedFiles(paths) {
-    return filesInScope(['diff', '--cached', '--name-only', '-z'], paths);
+  function filesInScope(args, paths, { caseSensitive = false } = {}) {
+    return run([...(caseSensitive ? exactPathCase : []), '--literal-pathspecs', ...args, '--', ...paths])
+      .stdout.split('\0').filter(Boolean);
   }
 
-  function baselineFiles(paths) {
-    return [...new Set(filesInScope(['ls-files', '--cached', '--others', '--exclude-standard', '-z'], paths))].sort();
+  function stagedFiles(paths, options) {
+    const renames = options?.caseSensitive ? ['--no-renames'] : [];
+    return filesInScope(['diff', '--cached', '--name-only', '-z', ...renames], paths, options);
+  }
+
+  function baselineFiles(paths, options) {
+    return [...new Set(filesInScope(['ls-files', '--cached', '--others', '--exclude-standard', '-z'], paths, options))].sort();
   }
 
   function changedBaselinePaths(paths) {
@@ -155,23 +215,24 @@ export function git({ root, initialization = false, env = process.env }) {
     return [...new Set([...tracked, ...untracked])].sort();
   }
 
-  function assertScopeUnstaged(paths) {
-    const staged = stagedFiles(paths);
+  function assertScopeUnstaged(paths, options) {
+    const staged = stagedFiles(paths, options);
     if (staged.length) throw new Error('本轮基线路径已有暂存改动，请先审阅：' + staged.join('、'));
   }
 
-  function baseline({ paths, fallbackUsername, position }) {
+  function baseline({ paths, fallbackUsername, position, caseSensitive = false, caseRemovedPaths }) {
     if (JSON.stringify(branchPosition(undefined, { baseline: true })) !== JSON.stringify(position)) {
       throw new Error('Workspace 基线准备后 Git 分支或提交发生变化');
     }
-    assertScopeUnstaged(paths);
+    assertScopeUnstaged(paths, { caseSensitive });
     bootstrapIdentity(root, { fallbackUsername });
     install(root, { replace: false });
     checkInstallation(root);
     try {
-      return commit(paths, 'chore: 初始化 Workspace 子项目');
+      const message = 'chore: 初始化 Workspace 子项目';
+      return caseSensitive ? commitCaseSensitiveBaseline(paths, message, position, caseRemovedPaths) : commit(paths, message);
     } catch (error) {
-      if (oid('HEAD') !== position.head) throw error;
+      if (caseSensitive || oid('HEAD') !== position.head) throw error;
       const staged = stagedFiles(paths);
       if (staged.length) {
         if (position.head) run(['--literal-pathspecs', 'restore', '--staged', '--', ...staged]);
@@ -529,8 +590,16 @@ export function git({ root, initialization = false, env = process.env }) {
     return { base: targetBase, baseHead, head: branch, title: prTitle, body: prBody, commits, files };
   }
 
+  function spawnPrCli(cli, args) {
+    const settings = { cwd: repo.root, env, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 };
+    if (process.platform === 'win32' && /\.[cm]?js$/iu.test(cli)) {
+      return spawnSync(process.execPath, ['--', cli, ...args], settings);
+    }
+    return spawnSync(cli, args, settings);
+  }
+
   function runPrCli(cli, args) {
-    const result = spawnSync(cli, args, { cwd: repo.root, env, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
+    const result = spawnPrCli(cli, args);
     if (result.error?.code === 'ENOENT') {
       throw new Error(`未找到 PR 工具 ${cli}，请配置并登录 PR CLI`);
     }
@@ -586,7 +655,7 @@ export function git({ root, initialization = false, env = process.env }) {
     if (!env.BIFANG_PR_CLI && !slug) return null;
     const args = ['pr', 'list', ...(slug ? ['--repo', slug] : []), '--base', base, '--head', branch, '--state', 'merged',
       '--json', 'number,headRefName,headRefOid,baseRefName,mergeCommit,isCrossRepository'];
-    const result = spawnSync(env.BIFANG_PR_CLI || 'gh', args, { cwd: repo.root, env, encoding: 'utf8' });
+    const result = spawnPrCli(env.BIFANG_PR_CLI || 'gh', args);
     if (result.status !== 0) return null;
     let pulls;
     try { pulls = JSON.parse(result.stdout); } catch { return null; }
@@ -698,6 +767,7 @@ export function git({ root, initialization = false, env = process.env }) {
     remoteDefaultBranch, resolveRemote, describePullRequest, createPullRequest, publish, releaseSource, syncReleaseSource, planReleaseRefs, publishRelease,
     withLock, oid, baseline, assertScopeUnstaged, syncPrimary,
     inspectBaseline: () => branchPosition(undefined, { baseline: true }),
+    supportsCaseSensitiveBaseline: true,
     baselineFiles, changedBaselinePaths,
     readCommitted: (head, file) => run(['show', head + ':' + file]).stdout,
     // 一次 ls-tree 返回给定路径中已在提交里的条目，替代逐个 rev-parse。

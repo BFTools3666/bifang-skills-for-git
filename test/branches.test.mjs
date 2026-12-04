@@ -4,12 +4,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { branchDriver } from '../.agents/skills/bifang-git-release/scripts/branches.mjs';
 import { git } from '../.agents/skills/bifang-git-release/scripts/repository.mjs';
+import { runGit } from '../.agents/skills/desktop-configure-git-commits/scripts/configure_git_commit.mjs';
 
 function fixture(t, base = 'master') {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'bifang-branches-'));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', BIFANG_PR_CLI: '' };
+  const globalConfig = path.join(scratch, 'gitconfig');
+  fs.writeFileSync(globalConfig, '');
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1', BIFANG_PR_CLI: '' };
   const run = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   const root = path.join(scratch, 'alice');
   const remote = path.join(scratch, 'remote.git');
@@ -78,6 +82,27 @@ test('classified branch pulls remote primary, retains existing hooks, and descri
   assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/' + created.branch), '');
 });
 
+test('branch creation uses the default file hook when configured hooks are unavailable', t => {
+  const { root, env, driver, run, base } = fixture(t);
+  const head = driver.oid('HEAD');
+  const legacy = branchDriver({
+    run: (args, options) => args.includes('hook') && args.includes('list')
+      ? { returncode: 1, stdout: '' } : runGit(root, args, { ...options, env }),
+    oid: driver.oid,
+    inspectBranch: driver.inspectBranch,
+    mainBranch: () => base,
+    remoteRefs: () => new Map([['refs/heads/' + base, head]]),
+    fetchObjects() {},
+    commonDir: fs.realpathSync(path.join(root, '.git')),
+  });
+  const plan = legacy.planBranch({ type: 'feature', summary: 'legacy hook', date: '2026-12-01', sourceHead: head });
+  legacy.createBranch(plan);
+  assert.equal(run(root, 'branch', '--show-current'), plan.branch);
+  assert.ok(fs.existsSync(path.join(root, '.git', 'hooks', 'prepare-commit-msg')));
+  run(root, 'commit', '--allow-empty', '-m', 'Legacy hook');
+  assert.match(run(root, 'log', '-1', '--format=%B'), /Bifang-Change-Type: feature/u);
+});
+
 test('branch classification corrects a copied trailer, preserves body examples and rejects ambiguous duplicate trailers', t => {
   const { root, driver, run } = fixture(t);
   driver.createBranch(driver.planBranch({ type: 'feature', summary: 'export', date: '2026-12-01' }));
@@ -92,6 +117,61 @@ test('branch classification corrects a copied trailer, preserves body examples a
   assert.throws(() => run(root, 'commit', '--allow-empty', '-m', message + '\nbifang-change-type: reconstructor'),
     /重复的 Bifang-Change-Type/u);
   assert.equal(run(root, 'rev-parse', 'HEAD'), head);
+});
+
+test('Windows baseline commits the exact renamed case and preserves staging on rejection and a branch race', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { scratch, root, env, driver, run, write } = fixture(t);
+  run(root, 'config', 'core.ignorecase', 'true');
+  const plan = driver.planBranch({ type: 'feature', summary: 'agent-rules', date: '2026-12-01' });
+  driver.createBranch(plan);
+  const original = 'Original Agent rules\nPreserve project boundaries.\nKeep native test evidence.\n';
+  const head = write(root, 'aGenTs.md', original);
+  const previous = path.join(root, 'aGenTs.md');
+  fs.renameSync(previous, path.join(scratch, 'old-rules'));
+  const migrated = original + 'Migrated Agent rule\n';
+  fs.writeFileSync(path.join(root, 'AGENTS.md'), migrated);
+  fs.writeFileSync(path.join(root, 'unrelated'), 'Unrelated work\n');
+  run(root, 'add', '--', 'unrelated');
+
+  const hooks = path.join(root, '.git', 'hooks');
+  fs.mkdirSync(hooks, { recursive: true });
+  const preCommit = path.join(hooks, 'pre-commit');
+  fs.writeFileSync(preCommit, '#!/bin/sh\necho forced-baseline-refusal >&2\nexit 1\n', { mode: 0o755 });
+  const caseSensitive = true;
+  const paths = driver.baselineFiles(['aGenTs.md', 'AGENTS.md'], { caseSensitive });
+  assert.deepEqual(paths, ['AGENTS.md', 'aGenTs.md']);
+  const baseline = { paths, position: driver.inspectBaseline(), caseSensitive, caseRemovedPaths: ['aGenTs.md'] };
+  assert.throws(() => driver.baseline(baseline), /forced-baseline-refusal/u);
+  assert.equal(driver.oid('HEAD'), head);
+  assert.equal(run(root, 'diff', '--cached', '--name-only'), 'unrelated');
+  assert.equal(fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8'), migrated);
+
+  env.BIFANG_TEST_BASELINE_BRANCH = plan.branch;
+  fs.writeFileSync(preCommit, '#!/bin/sh\ntest "$(git symbolic-ref --short HEAD)" = "$BIFANG_TEST_BASELINE_BRANCH"\n', { mode: 0o755 });
+  assert.equal(driver.baseline(baseline), driver.oid('HEAD'));
+  assert.equal(run(root, 'ls-tree', '--name-only', 'HEAD', '--', ...paths), 'AGENTS.md');
+  assert.equal(run(root, 'show', 'HEAD:AGENTS.md'), migrated.trimEnd());
+  assert.match(run(root, 'log', '-1', '--format=%B'), /Bifang-Change-Type: feature/u);
+  assert.equal(run(root, 'status', '--porcelain'), 'A  unrelated');
+
+  const position = driver.inspectBaseline();
+  const advanced = run(root, 'commit-tree', 'HEAD^{tree}', '-p', position.head, '-m', 'Another developer advances HEAD');
+  fs.renameSync(path.join(root, 'AGENTS.md'), path.join(scratch, 'finalized-rules'));
+  fs.writeFileSync(previous, migrated);
+  const staged = run(root, 'ls-files', '--stage', '-z');
+  env.BIFANG_TEST_LIVE_GIT_DIR = run(root, 'rev-parse', '--absolute-git-dir');
+  env.BIFANG_TEST_LIVE_REF = 'refs/heads/' + position.branch;
+  env.BIFANG_TEST_LIVE_BEFORE = position.head;
+  env.BIFANG_TEST_LIVE_ADVANCE = advanced;
+  fs.writeFileSync(preCommit, '#!/bin/sh\nexec git --git-dir "$BIFANG_TEST_LIVE_GIT_DIR" update-ref ' +
+    '"$BIFANG_TEST_LIVE_REF" "$BIFANG_TEST_LIVE_ADVANCE" "$BIFANG_TEST_LIVE_BEFORE"\n', { mode: 0o755 });
+  assert.throws(() => driver.baseline({ ...baseline, position, caseRemovedPaths: ['AGENTS.md'] }), /无法更新已审阅/u);
+  assert.equal(driver.oid('HEAD'), advanced);
+  assert.equal(run(root, 'ls-tree', '--name-only', 'HEAD', '--', ...paths), 'AGENTS.md');
+  assert.equal(run(root, 'ls-files', '--stage', '-z'), staged);
+  assert.equal(fs.readFileSync(previous, 'utf8'), migrated);
 });
 
 test('sync folds the latest remote master into an existing classified branch without treating the merge as a feature', t => {
@@ -204,7 +284,7 @@ test('cleanup compares reviewed tips, keeps dirty/occupied and divergent branche
   run(root, 'push', 'origin', base);
   const merged = run(root, 'rev-parse', 'HEAD');
   run(root, 'branch', '-f', 'cross-fork', tip);
-  const mock = path.join(scratch, 'pr-cli');
+  const mock = path.join(scratch, 'pr cli.mjs');
   fs.writeFileSync(mock, `#!/usr/bin/env node
 const args = process.argv.slice(2);
 const branch = args[args.indexOf('--head') + 1];
