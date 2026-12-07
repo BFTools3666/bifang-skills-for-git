@@ -424,41 +424,12 @@ test('release reuses an annotated remote tag byte for byte and rejects tags on o
   assert.equal(run(root, 'rev-parse', 'refs/heads/beta'), head);
 });
 
-test('ordinary local commits and an untagged legacy remote channel stay protected', t => {
-  const { root, bob, driver, write, run, base } = fixture(t, 'main');
-  const initial = run(root, 'rev-parse', base);
+test('ordinary local commits on the release source stay protected', t => {
+  const { root, driver, write, run, base } = fixture(t, 'main');
   const user = write(root, 'unmerged', 'A local application change');
-  let source = driver.releaseSource('origin');
+  const source = driver.releaseSource('origin');
   assert.throws(() => driver.syncReleaseSource(source), /尚未合入/u);
   assert.equal(run(root, 'rev-parse', base), user);
-  run(root, 'switch', '-c', 'fix-backup');
-  run(root, 'branch', '-f', base, initial);
-  run(root, 'switch', base);
-  fs.mkdirSync(path.join(root, '.harness'));
-  const oldTag = 'v1.1.0';
-  const legacy = write(root, '.harness/release-context.json', JSON.stringify({ schemaVersion: 2,
-    branch: base, channel: 'release', tag: oldTag, sourceHead: initial }));
-  // Use the exact legacy release commit subject with the checked-in context and a preserved tag.
-  run(root, 'commit', '--amend', '-m', 'chore(release): 发布 v1.1.0');
-  const release = run(root, 'rev-parse', 'HEAD');
-  assert.notEqual(release, legacy);
-  run(root, 'tag', '-a', '-m', 'Old release', oldTag);
-  run(root, 'branch', 'release');
-  run(root, 'push', 'origin', 'release');
-  const nextHead = write(bob, 'merged', 'A merged feature');
-  run(bob, 'push', 'origin', base);
-  source = driver.releaseSource('origin');
-  assert.throws(() => driver.planReleaseRefs(source, 'release', 'v1.2.0'), /远端渠道分支无法快进/u);
-  assert.equal(run(root, 'rev-parse', 'release'), release);
-  run(root, 'push', 'origin', 'refs/tags/' + oldTag);
-  const preview = driver.planReleaseRefs(source, 'release', 'v1.2.0');
-  driver.syncReleaseSource(source);
-  driver.publishRelease(source, 'release', 'v1.2.0', preview);
-  assert.equal(run(root, 'rev-parse', base), nextHead);
-  assert.equal(run(root, 'rev-parse', 'release'), nextHead);
-  assert.equal(run(root, 'rev-parse', oldTag + '^{commit}'), release);
-  assert.equal(run(root, 'rev-parse', 'fix-backup'), user);
-  assert.equal(run(root, 'ls-remote', 'origin', 'refs/tags/' + oldTag + '^{}').split(/\s/u)[0], release);
 });
 
 test('a concurrent channel advance rejects the atomic push and leaves the local and remote tag absent', t => {

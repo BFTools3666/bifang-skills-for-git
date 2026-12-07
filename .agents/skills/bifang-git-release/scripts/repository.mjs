@@ -444,53 +444,8 @@ export function git({ root, initialization = false, env = process.env }) {
     return { remote, branch, head };
   }
 
-  function legacyReleaseParent(tip, { branch, channel, remote }, preserved) {
-    const commit = run(['--no-replace-objects', 'cat-file', 'commit', tip]).stdout;
-    const bodyStart = commit.indexOf('\n\n');
-    const parents = commit.slice(0, bodyStart).split('\n').filter(line => line.startsWith('parent '));
-    if (parents.length !== 1 || !commit.slice(bodyStart + 2).startsWith('chore(release): 发布 v')) return null;
-    const parent = parents[0].slice('parent '.length);
-    if (!oid(parent + '^{commit}')) return null;
-    const files = run(['--no-replace-objects', 'diff', '--name-only', '--no-renames', '-z', parent, tip])
-      .stdout.split('\0').filter(Boolean);
-    for (const file of files.filter(file => /(?:^|\/)\.harness\/(?:projects\/[^/]+\/)?release-context\.json$/u.test(file))) {
-      let saved;
-      try {
-        saved = JSON.parse(run(['--no-replace-objects', 'show', tip + ':' + file]).stdout);
-      } catch {
-        continue;
-      }
-      if (![1, 2].includes(saved?.schemaVersion) || saved.sourceHead !== parent || !protectedBranches.has(saved.branch) ||
-          (branch && saved.branch !== branch) || (channel && (saved.channelRef ?? saved.channel) !== channel) ||
-          typeof saved.tag !== 'string') continue;
-      const versionFiles = new Set(Array.isArray(saved.versionFiles) ? saved.versionFiles.map(item => item?.path) : []);
-      const archivePath = saved.recordsArchive?.path;
-      if (!files.every(changed => changed === file || versionFiles.has(changed) ||
-          /(?:^|\/)release-notes\.json$/u.test(changed) ||
-          (typeof archivePath === 'string' && archivePath.startsWith('docs/releases/') &&
-            (changed === archivePath || changed.endsWith('/' + archivePath))))) continue;
-      const ref = 'refs/tags/' + saved.tag;
-      if (run(['check-ref-format', ref], { check: false }).returncode !== 0) continue;
-      if (preserved) return parent;
-      if (!remote && oid(ref + '^{commit}') === tip) return parent;
-      if (remote) {
-        const peeled = ref + '^{}';
-        const tags = queryRemoteRefs(remote, [ref, peeled]);
-        if ((tags.get(peeled) ?? tags.get(ref)) === tip) return parent;
-      }
-    }
-    return null;
-  }
-
-  function canAdvanceReleaseRef(previous, head, legacy) {
-    if (!previous || ancestorOf(previous, head)) return true;
-    // The former tip must have a tag on the same side. That tag also retains
-    // ancestor metadata commits, including older releases to another channel.
-    let parent = legacyReleaseParent(previous, legacy, false);
-    while (parent && !ancestorOf(parent, head)) {
-      parent = legacyReleaseParent(parent, { branch: legacy.branch }, true);
-    }
-    return parent !== null;
+  function canAdvanceReleaseRef(previous, head) {
+    return !previous || ancestorOf(previous, head);
   }
 
   function syncReleaseSource(source) {
@@ -500,24 +455,16 @@ export function git({ root, initialization = false, env = process.env }) {
     if (remoteRefs(remote, [ref]).get(ref) !== head) throw new Error('远端发布来源已变化，请重新预览');
     const position = branchPosition(undefined, { shippingChannel: null });
     const previous = directRef(ref);
-    if (!canAdvanceReleaseRef(previous, head, { branch })) {
+    if (!canAdvanceReleaseRef(previous, head)) {
       throw new Error('本地 ' + branch + ' 包含尚未合入远端的提交；请通过工作分支处理后重新发布');
     }
     if (fetchTrackingBranch(remote, branch) !== head) throw new Error('远端发布来源已变化，请重新预览');
     if (!previous) {
       run(['switch', '--no-overwrite-ignore', '--no-track', '-c', branch, head]);
-    } else if (ancestorOf(previous, head)) {
+    } else {
       if (position.branch !== branch) run(['switch', '--no-overwrite-ignore', '--no-guess', '--', branch]);
       if (inspectBranch(branch).head !== previous) throw new Error('本地发布来源已变化，请重新预览');
       if (head !== previous) run(['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', head]);
-    } else {
-      // Legacy metadata remains reachable from its verified tags.
-      if (position.branch === branch) run(['switch', '--no-overwrite-ignore', '--detach', head]);
-      if (run(['worktree', 'list', '--porcelain', '-z']).stdout.split('\0').includes('branch ' + ref)) {
-        throw new Error('其他工作树已检出发布来源分支：' + branch);
-      }
-      run(['update-ref', '--no-deref', ref, head, previous]);
-      run(['switch', '--no-overwrite-ignore', '--no-guess', '--', branch]);
     }
     const current = inspectBranch(branch);
     if (current.head !== head) throw new Error('本地与远端发布来源不一致');
@@ -538,8 +485,8 @@ export function git({ root, initialization = false, env = process.env }) {
     const localChannel = directRef(channelRef);
     const remoteChannel = remoteSnapshot.get(channelRef) ?? null;
     if (remoteChannel) fetchObjects(remote, [remoteChannel]);
-    if (!canAdvanceReleaseRef(localChannel, head, { channel })) throw new Error('本地渠道分支无法快进：' + channel);
-    if (!canAdvanceReleaseRef(remoteChannel, head, { channel, remote })) throw new Error('远端渠道分支无法快进：' + channel);
+    if (!canAdvanceReleaseRef(localChannel, head)) throw new Error('本地渠道分支无法快进：' + channel);
+    if (!canAdvanceReleaseRef(remoteChannel, head)) throw new Error('远端渠道分支无法快进：' + channel);
     const localTag = tagRef ? directRef(tagRef) : null;
     const remoteTag = tagRef ? remoteSnapshot.get(tagRef) ?? null : null;
     if (remoteTag && remoteTag !== localTag) fetchObjects(remote, [remoteTag]);
