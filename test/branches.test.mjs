@@ -14,6 +14,9 @@ function fixture(t, base = 'master') {
   const globalConfig = path.join(scratch, 'gitconfig');
   fs.writeFileSync(globalConfig, '');
   const env = { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1', BIFANG_PR_CLI: '' };
+  delete env.GIT_EDITOR;
+  delete env.VISUAL;
+  delete env.EDITOR;
   const run = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   const root = path.join(scratch, 'alice');
   const remote = path.join(scratch, 'remote.git');

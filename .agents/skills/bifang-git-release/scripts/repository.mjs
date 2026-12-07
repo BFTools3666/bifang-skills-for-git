@@ -740,11 +740,42 @@ export function git({ root, initialization = false, env = process.env }) {
     return { refs, remoteSourceHead: remoteRefs(remote, ['refs/heads/' + branch]).get('refs/heads/' + branch) ?? null };
   }
 
+  function isStaleLock(directory) {
+    const ownerFile = path.join(directory, 'owner.json');
+    try {
+      const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+      if (!owner || owner.host !== os.hostname() || !Number.isInteger(owner.pid) || owner.pid <= 0) return false;
+      try {
+        process.kill(owner.pid, 0);
+        return false;
+      } catch (error) {
+        return error?.code === 'ESRCH';
+      }
+    } catch {
+      return false;
+    }
+  }
+
   async function withLock(callback) {
     const directory = path.join(repo.commonDir, 'bifang-release.lock');
-    fs.mkdirSync(directory);
+    const acquire = () => {
+      fs.mkdirSync(directory);
+      fs.writeFileSync(path.join(directory, 'owner.json'), JSON.stringify({
+        pid: process.pid, host: os.hostname(), createdAt: new Date().toISOString(),
+      }) + '\n', { flag: 'wx' });
+    };
+    try {
+      acquire();
+    } catch (error) {
+      if (error?.code === 'EEXIST' && isStaleLock(directory)) {
+        fs.rmSync(directory, { recursive: true, force: true });
+        acquire();
+      } else {
+        throw error;
+      }
+    }
     try { return await callback(); }
-    finally { fs.rmdirSync(directory); }
+    finally { fs.rmSync(directory, { recursive: true, force: true }); }
   }
 
   function branchChanges(base, head, { fromMergeBase = false } = {}) {

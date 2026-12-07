@@ -89,6 +89,9 @@ export function cleanupDriver({ run, oid, mainBranch, remoteDefaultBranch, remot
       }
       run(['update-ref', '--no-deref', '--stdin'], { input: localItems.map(
         item => 'delete refs/heads/' + item.branch + ' ' + item.local + '\n').join('') });
+      for (const item of localItems) {
+        run(['config', '--remove-section', 'branch.' + item.branch], { check: false });
+      }
     }
     return { remote: fresh.remote, base: fresh.base, baseHead: fresh.baseHead, deleted: fresh.candidates, skipped: fresh.skipped };
   }
