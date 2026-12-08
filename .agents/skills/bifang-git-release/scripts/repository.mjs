@@ -604,6 +604,131 @@ export function git({ root, initialization = false, env = process.env }) {
     }
   }
 
+  const disallowedMergeStrategyPattern = /(?:merge commits?|squash merges?|rebase merges?) (?:are )?not allowed|not allowed to create (?:merge commits?|squash merges?|rebase merges?)/iu;
+  const skippedAutoMergePattern = /permission|forbidden|\b403\b|not authorized|unauthorized|not accessible|access denied|must have write access|viewer.?cannot.?merge|not allowed to merge|only .*collaborators|branch protection|protected branch|policy prohibits|base branch policy|review(?:ing|s)? (?:is |are )?required|approving review|code owner|status check|required check|merge queue|not mergeable|cannot be merged|blocked|administrator privileges|--admin|unexpected pr command merge|unknown command.*merge|无权限|权限不足|不具备.*权限|没有.*权限|保护分支|需要审批|检查未通过/iu;
+
+  function mergePullRequest(remote, prResult, { head } = {}) {
+    if (!prResult || prResult.status === 'skipped') {
+      return { status: 'skipped', reason: prResult?.reason ?? '未创建 PR，跳过自动合并' };
+    }
+    if (!prToolAvailable(remote)) {
+      return { status: 'skipped', reason: '未配置可用的 PR CLI，已略过自动合并' };
+    }
+    const repoSlug = githubRepoSlug(remoteUrl(remote));
+    const cli = env.BIFANG_PR_CLI || 'gh';
+    const repoArgs = repoSlug ? ['--repo', repoSlug] : [];
+    const target = String(prResult.number ?? prResult.url);
+    const strategies = ['--merge', '--squash', '--rebase'];
+    let lastError = '';
+    for (const strategy of strategies) {
+      const args = ['pr', 'merge', target, ...repoArgs, strategy, ...(head ? ['--match-head-commit', head] : [])];
+      const result = spawnPrCli(cli, args);
+      if (result.status === 0) {
+        return {
+          status: 'merged',
+          strategy: strategy.slice(2),
+          url: prResult.url,
+          ...(prResult.number !== undefined ? { number: prResult.number } : {}),
+        };
+      }
+      const message = (result.stderr || result.stdout || result.error?.message || '').trim() || '未知错误';
+      lastError = message;
+      if (disallowedMergeStrategyPattern.test(message)) continue;
+      if (skippedAutoMergePattern.test(message)) {
+        return { status: 'skipped', reason: '当前账号不具备自动合并权限或受仓库策略限制，已略过自动合并：' + message };
+      }
+      throw new Error('工作分支已推送且 PR 已就绪，但自动合并 PR 失败：' + message);
+    }
+    return { status: 'skipped', reason: '仓库不允许默认自动合并策略，已略过自动合并：' + lastError };
+  }
+
+  function occupiedInOtherWorktree(ref) {
+    const currentRoot = fs.realpathSync(repo.root);
+    let worktreePath = null;
+    for (const entry of run(['worktree', 'list', '--porcelain', '-z']).stdout.split('\0')) {
+      if (entry.startsWith('worktree ')) worktreePath = fs.realpathSync(entry.slice('worktree '.length));
+      else if (entry === 'branch ' + ref && worktreePath && worktreePath !== currentRoot) return true;
+      else if (!entry) worktreePath = null;
+    }
+    return false;
+  }
+
+  function finishPushCleanup(remote, { branch, head, base, merged = false } = {}) {
+    if (!base || protectedBranches.has(branch)) {
+      return { status: 'skipped', reason: '当前为主分支或无目标主分支，无需切换或清理业务分支' };
+    }
+    const current = inspectBranch(branch);
+    if (current.head !== head) throw new Error('推送收尾前本地分支提交发生变化：' + branch);
+    const baseRef = 'refs/heads/' + base;
+    if (occupiedInOtherWorktree(baseRef)) {
+      return { status: 'skipped', reason: `其他工作树已检出主分支 ${base}，保留当前业务分支 ${branch}` };
+    }
+    const latestBaseHead = fetchTrackingBranch(remote, base);
+    if (!latestBaseHead) throw new Error('无法获取远端主分支提交：' + remote + '/' + base);
+    const localBase = directRef(baseRef);
+    let primaryAligned = true;
+    let primaryWarning;
+    if (!localBase) {
+      run(['switch', '--no-overwrite-ignore', '--no-track', '-c', base, latestBaseHead]);
+    } else {
+      run(['switch', '--no-overwrite-ignore', '--no-guess', '--', base]);
+      if (localBase !== latestBaseHead) {
+        if (ancestorOf(localBase, latestBaseHead)) {
+          run(['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', latestBaseHead]);
+        } else {
+          primaryAligned = false;
+          primaryWarning = `本地 ${base} 包含尚未合入远端的提交，已切回本地 ${base} 但未快进覆盖`;
+        }
+      }
+    }
+    const switched = inspectBranch(base);
+    const branchRef = 'refs/heads/' + branch;
+    let localDeleted = false;
+    let localRetainedReason;
+    if (occupiedInOtherWorktree(branchRef)) {
+      localRetainedReason = `其他工作树已检出业务分支 ${branch}，已保留本地分支`;
+    } else if (oid(branchRef) === head) {
+      run(['update-ref', '--no-deref', '-d', branchRef, head]);
+      run(['config', '--remove-section', 'branch.' + branch], { check: false });
+      localDeleted = true;
+    } else {
+      localRetainedReason = `本地业务分支 ${branch} 提交已变化，已保留本地分支`;
+    }
+    let remoteDeleted = false;
+    let remoteRetainedReason;
+    if (merged) {
+      const currentRemote = remoteRefs(remote, [branchRef]).get(branchRef) ?? null;
+      if (!currentRemote) {
+        remoteDeleted = true;
+      } else if (currentRemote === head) {
+        const deleted = run(['push', '--no-follow-tags', '--force-with-lease=' + branchRef + ':' + head, '--', remote, ':' + branchRef],
+          { check: false });
+        if (deleted.returncode === 0 && !remoteRefs(remote, [branchRef]).has(branchRef)) {
+          remoteDeleted = true;
+        } else {
+          remoteRetainedReason = '远端业务分支清理未完成：' + (deleted.stderr || deleted.stdout || '未知错误').trim();
+        }
+      } else {
+        remoteRetainedReason = `远端业务分支 ${branch} 包含新提交，已保留远端分支`;
+      }
+    } else {
+      remoteRetainedReason = 'PR 尚未合并，保留远端业务分支';
+    }
+    return {
+      status: 'completed',
+      switchedTo: switched.branch,
+      head: switched.head,
+      baseHead: latestBaseHead,
+      primaryAligned,
+      ...(primaryWarning ? { primaryWarning } : {}),
+      branch,
+      localDeleted,
+      ...(localRetainedReason ? { localRetainedReason } : {}),
+      remoteDeleted,
+      ...(remoteRetainedReason ? { remoteRetainedReason } : {}),
+    };
+  }
+
   function mergedPullRequest(remote, base, baseHead, branch, head) {
     const slug = githubRepoSlug(remoteUrl(remote));
     if (!env.BIFANG_PR_CLI && !slug) return null;
@@ -749,7 +874,8 @@ export function git({ root, initialization = false, env = process.env }) {
     ...cleanupDriver({ run, oid, mainBranch, remoteDefaultBranch, remoteRefs, fetchObjects, assertPushRemote, mergedPullRequest, commonDir: repo.commonDir }),
     inspect, inspectShip, inspectTaggedSource, inspectBranch, commit, tag, releaseChannelHead, finishRelease, remoteKnown, isRemoteEmpty, assertPushAllowed,
     checkRefFormat: ref => run(['check-ref-format', ref]),
-    remoteDefaultBranch, resolveRemote, describePullRequest, createPullRequest, publish, releaseSource, syncReleaseSource, planReleaseRefs, publishRelease,
+    remoteDefaultBranch, resolveRemote, describePullRequest, createPullRequest, mergePullRequest, finishPushCleanup,
+    publish, releaseSource, syncReleaseSource, planReleaseRefs, publishRelease,
     withLock, oid, baseline, assertScopeUnstaged, syncPrimary,
     inspectBaseline: () => branchPosition(undefined, { baseline: true }),
     supportsCaseSensitiveBaseline: true,
