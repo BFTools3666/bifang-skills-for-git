@@ -516,7 +516,7 @@ export function git({ root, initialization = false, env = process.env }) {
     const firstSubject = commits.map(line => line.replace(/^[a-f0-9]+\s+/u, ''))
       .find(subject => !subject.startsWith(primaryMergePrefix)) ?? branch;
     const description = title?.trim() || firstSubject;
-    const prTitle = prefix && !new RegExp('^' + prefix + '(?:\\([^)]*\\))?!?:\\s', 'u').test(description)
+    const prTitle = prefix && !/^[a-z]+(?:\([^)]*\))?!?:\s/u.test(description)
       ? prefix + ': ' + description : description;
     const commitLines = commits.length ? commits.map(line => `- ${line}`).join('\n') : `- ${head.slice(0, 7)}（无新增提交记录）`;
     const fileLines = files.length ? files.map(line => `- ${line}`).join('\n') : '- 无变更文件记录';
@@ -557,6 +557,9 @@ export function git({ root, initialization = false, env = process.env }) {
     return result.stdout.trim();
   }
 
+  // 非 GitHub 远端且未配置 PR CLI 时只推送分支，PR 交给远端平台手动创建。
+  const prToolAvailable = remote => Boolean(env.BIFANG_PR_CLI || githubRepoSlug(remoteUrl(remote)));
+
   function openPullRequests(remote, pr) {
     const repoSlug = githubRepoSlug(remoteUrl(remote));
     if (!env.BIFANG_PR_CLI && !repoSlug) throw new Error('请为所选远端配置兼容 gh 的 BIFANG_PR_CLI 以创建 PR');
@@ -571,6 +574,10 @@ export function git({ root, initialization = false, env = process.env }) {
 
   function createPullRequest(remote, pr) {
     if (!pr) return { status: 'skipped', reason: '远端为空仓库首次初始化推送，无基线分支可创建 PR' };
+    if (!prToolAvailable(remote)) {
+      return { status: 'skipped', reason: '远端不是 GitHub 且未配置兼容 gh 的 BIFANG_PR_CLI，工作分支已推送，请在远端平台手动创建 PR',
+        base: pr.base, head: pr.head, title: pr.title, body: pr.body };
+    }
     let temp;
     try {
       const { cli, repoArgs, existing } = openPullRequests(remote, pr);
@@ -763,7 +770,7 @@ export function git({ root, initialization = false, env = process.env }) {
         if (target.head !== branch || remoteRefs(remote, ['refs/heads/' + target.base]).get('refs/heads/' + target.base) !== target.baseHead) {
           throw new Error('PR 分支已变化，请重新预览');
         }
-        openPullRequests(remote, target);
+        if (prToolAvailable(remote)) openPullRequests(remote, target);
       } else if (pr) {
         throw new Error('远端主分支已移除，请重新预览');
       }

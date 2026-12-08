@@ -75,7 +75,9 @@ test('classified branch pulls remote primary, retains existing hooks, and descri
   assert.match(pr.title, /^feat: 支持导出$/u);
   assert.match(pr.body, /用户可以导出明细。/u);
   assert.match(pr.body, /Bifang-Change-Type: feature/u);
-  assert.throws(() => driver.pushBranch('origin', { branch: created.branch, head: featureHead }), /配置兼容 gh/u);
+  // 非 GitHub 远端且未配置 PR CLI 时不拦截推送，PR 记为跳过并说明原因。
+  assert.equal(driver.createPullRequest('origin', pr).status, 'skipped');
+  assert.match(driver.createPullRequest('origin', pr).reason, /手动创建 PR/u);
   assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/' + created.branch), '');
   assert.throws(() => driver.planBranch(source), /同名分支/u);
   assert.throws(() => driver.planBranch({ ...source, date: '2026-02-30' }), /日期/u);
