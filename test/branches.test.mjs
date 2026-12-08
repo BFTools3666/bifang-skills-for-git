@@ -61,6 +61,9 @@ test('classified branch pulls remote primary, retains existing hooks, and descri
   const created = driver.createBranch(preview);
   assert.equal(created.base, 'master');
   assert.equal(created.head, primary);
+  assert.equal(created.localBaseHead, primary);
+  assert.equal(run(root, 'rev-parse', base), primary);
+  assert.equal(run(root, 'rev-parse', 'origin/' + base), primary);
   assert.equal(run(root, 'rev-parse', 'FETCH_HEAD'), primary);
   const featureHead = write(root, 'export', '支持导出');
   assert.match(run(root, 'log', '-1', '--format=%B'), /^支持导出\n\nBifang-Change-Type: feature$/u);
@@ -473,4 +476,111 @@ test('reports primary advancing during push without changing which checked commi
   assert.equal(run(root, 'rev-parse', base, 'test', 'v1.2.3-test'), [source.head, source.head, source.head].join('\n'));
   assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/main').split(/\s/u)[0], next);
   assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/test').split(/\s/u)[0], source.head);
+});
+
+test('branch start aligns local primary from another work branch and refuses diverged local primary', t => {
+  const { root, bob, driver, write, run, base } = fixture(t, 'main');
+  const first = driver.createBranch(driver.planBranch({ type: 'feature', summary: 'first-task', date: '2026-12-01' }));
+  write(root, 'first.txt', 'First task');
+  const remoteHead = write(bob, 'upstream.txt', 'Upstream change');
+  run(bob, 'push', 'origin', base);
+  assert.notEqual(run(root, 'rev-parse', base), remoteHead);
+
+  const second = driver.createBranch(driver.planBranch({ type: 'feature', summary: 'second-task', date: '2026-12-01' }));
+  assert.equal(second.branch, 'feature-20261201-second-task');
+  assert.equal(second.head, remoteHead);
+  assert.equal(run(root, 'rev-parse', base), remoteHead);
+  assert.equal(run(root, 'rev-parse', 'origin/' + base), remoteHead);
+  assert.equal(run(root, 'branch', '--show-current'), second.branch);
+  assert.ok(run(root, 'branch', '--list', first.branch));
+
+  // 本地主分支包含未合入远端的提交时，创建新需求分支必须安全拒绝且不丢弃本地提交。
+  run(root, 'switch', base);
+  const localOnly = write(root, 'local-main.txt', 'Unmerged local main commit');
+  assert.throws(() => driver.planBranch({ type: 'feature', summary: 'third-task', date: '2026-12-01' }), /尚未合入远端的提交/u);
+  assert.equal(run(root, 'rev-parse', base), localOnly);
+});
+
+test('mergePullRequest falls back to squash when merge commits are disallowed, skips on permission denied, and finishPushCleanup cleans appropriately', t => {
+  const { scratch, env, root, bob, driver, write, run, base } = fixture(t, 'main');
+  const prDirectory = path.join(scratch, 'prs');
+  fs.mkdirSync(prDirectory);
+  const mockCli = path.join(scratch, 'pr-cli.mjs');
+  fs.writeFileSync(mockCli, `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+const [pr, action, ...args] = process.argv.slice(2);
+if (pr !== 'pr') process.exit(2);
+const dir = process.env.BIFANG_TEST_PR_DIR;
+const opt = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+if (action === 'list') {
+  const file = path.join(dir, 'pr.json');
+  const items = fs.existsSync(file) ? [JSON.parse(fs.readFileSync(file, 'utf8'))] : [];
+  console.log(JSON.stringify(items.filter(item => item.state === opt('--state') && item.head === opt('--head'))));
+} else if (action === 'create') {
+  const record = { number: 42, url: 'https://example.invalid/pull/42', state: 'open', head: opt('--head'), base: opt('--base'), title: opt('--title') };
+  fs.writeFileSync(path.join(dir, 'pr.json'), JSON.stringify(record));
+  console.log(record.url);
+} else if (action === 'merge') {
+  if (process.env.BIFANG_TEST_MODE === 'denied') {
+    console.error('GraphQL: Viewer does not have permission to merge this pull request (403 Forbidden)');
+    process.exit(1);
+  }
+  if (process.env.BIFANG_TEST_MODE === 'squash-only' && args.includes('--merge')) {
+    console.error('GraphQL: Merge commits are not allowed on this repository.');
+    process.exit(1);
+  }
+  console.log('Merged');
+}
+`, { mode: 0o755 });
+  env.BIFANG_PR_CLI = mockCli;
+  env.BIFANG_TEST_PR_DIR = prDirectory;
+
+  // 场景 1：无权限时略过合并，切回主分支、清理本地业务分支并保留远端业务分支。
+  const task1 = driver.createBranch(driver.planBranch({ type: 'feature', summary: 'no-perm', date: '2026-12-01' }));
+  const head1 = write(root, 'a.txt', 'Feature A');
+  const pr1 = driver.describePullRequest('origin', { branch: task1.branch, head: head1 });
+  driver.pushBranch('origin', { branch: task1.branch, head: head1 }, pr1);
+  const created1 = driver.createPullRequest('origin', pr1);
+  env.BIFANG_TEST_MODE = 'denied';
+  const merge1 = driver.mergePullRequest('origin', created1, { head: head1 });
+  assert.equal(merge1.status, 'skipped');
+  assert.match(merge1.reason, /不具备自动合并权限|403/u);
+  const cleanup1 = driver.finishPushCleanup('origin', { branch: task1.branch, head: head1, base, merged: false });
+  assert.equal(cleanup1.status, 'completed');
+  assert.equal(cleanup1.switchedTo, base);
+  assert.equal(cleanup1.localDeleted, true);
+  assert.equal(cleanup1.remoteDeleted, false);
+  assert.equal(run(root, 'branch', '--show-current'), base);
+  assert.equal(run(root, 'branch', '--list', task1.branch), '');
+  assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/' + task1.branch).split(/\s/u)[0], head1);
+
+  // 场景 2：仓库仅允许 squash 时自动回退到 --squash 合并，切回并对齐主分支，同时清理本地和远端业务分支。
+  fs.rmSync(path.join(prDirectory, 'pr.json'), { force: true });
+  const task2 = driver.createBranch(driver.planBranch({ type: 'fixed', summary: 'auto-merge', date: '2026-12-01' }));
+  const head2 = write(root, 'b.txt', 'Fix B');
+  const pr2 = driver.describePullRequest('origin', { branch: task2.branch, head: head2 });
+  driver.pushBranch('origin', { branch: task2.branch, head: head2 }, pr2);
+  const created2 = driver.createPullRequest('origin', pr2);
+  env.BIFANG_TEST_MODE = 'squash-only';
+  const merge2 = driver.mergePullRequest('origin', created2, { head: head2 });
+  assert.equal(merge2.status, 'merged');
+  assert.equal(merge2.strategy, 'squash');
+  // 模拟远端主分支合并推进。
+  run(bob, 'fetch', 'origin');
+  run(bob, 'switch', base);
+  run(bob, 'merge', '--ff-only', 'origin/' + task2.branch);
+  run(bob, 'push', 'origin', base);
+  const mergedBaseHead = run(bob, 'rev-parse', base);
+  const cleanup2 = driver.finishPushCleanup('origin', { branch: task2.branch, head: head2, base, merged: true });
+  assert.equal(cleanup2.status, 'completed');
+  assert.equal(cleanup2.switchedTo, base);
+  assert.equal(cleanup2.head, mergedBaseHead);
+  assert.equal(cleanup2.primaryAligned, true);
+  assert.equal(cleanup2.localDeleted, true);
+  assert.equal(cleanup2.remoteDeleted, true);
+  assert.equal(run(root, 'branch', '--show-current'), base);
+  assert.equal(run(root, 'rev-parse', base), mergedBaseHead);
+  assert.equal(run(root, 'branch', '--list', task2.branch), '');
+  assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/' + task2.branch), '');
 });

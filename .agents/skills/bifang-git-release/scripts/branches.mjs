@@ -96,6 +96,27 @@ function installHook(run, commonDir) {
 }
 
 export function branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, fetchObjects, commonDir }) {
+  const ancestorOf = (older, newer) => older === newer ||
+    run(['--no-replace-objects', 'merge-base', '--is-ancestor', older, newer], { check: false }).returncode === 0;
+
+  function directRef(ref) {
+    if (run(['symbolic-ref', '--quiet', ref], { check: false }).returncode === 0) {
+      throw new Error('Git 操作需要直接引用，当前为符号引用：' + ref);
+    }
+    return oid(ref);
+  }
+
+  function occupiedInOtherWorktree(ref) {
+    const currentRoot = fs.realpathSync(run(['rev-parse', '--show-toplevel']).stdout.trimEnd());
+    let worktreePath = null;
+    for (const entry of run(['worktree', 'list', '--porcelain', '-z']).stdout.split('\0')) {
+      if (entry.startsWith('worktree ')) worktreePath = fs.realpathSync(entry.slice('worktree '.length));
+      else if (entry === 'branch ' + ref && worktreePath && worktreePath !== currentRoot) return true;
+      else if (!entry) worktreePath = null;
+    }
+    return false;
+  }
+
   function planBranch({ type, date: inputDate, summary = '', remote = 'origin', base: requestedBase, sourceHead }) {
     if (!types.has(type)) throw new Error('分支类别须为 feature、fixed 或 reconstructor');
     const date = branchDate(inputDate);
@@ -114,6 +135,14 @@ export function branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, 
       throw new Error('远端主分支已变化，请重新预览');
     }
     if (oid('refs/heads/' + branch) || refs.has('refs/heads/' + branch)) throw new Error('同名分支已存在：' + branch);
+    const localBaseRef = 'refs/heads/' + base;
+    const localBaseHead = directRef(localBaseRef);
+    if (localBaseHead && oid(baseHead + '^{commit}') && !ancestorOf(localBaseHead, baseHead)) {
+      throw new Error(`本地 ${base} 包含尚未合入远端的提交，无法与远端主分支对齐`);
+    }
+    if (localBaseHead && localBaseHead !== baseHead && occupiedInOtherWorktree(localBaseRef)) {
+      throw new Error(`其他工作树已检出主分支 ${base}，无法与远端主分支对齐`);
+    }
     return { type, date, summary: slug, branch, remote, base, baseHead, position,
       ...(requestedBase === undefined ? {} : { requestedBase }),
       ...(sourceHead === undefined ? {} : { sourceHead }) };
@@ -125,22 +154,47 @@ export function branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, 
       throw new Error('分支创建预览已变化，请重新预览');
     }
     fetchObjects(plan.remote, [plan.baseHead]);
+    const localBaseRef = 'refs/heads/' + plan.base;
+    const localBase = directRef(localBaseRef);
+    if (localBase && !ancestorOf(localBase, plan.baseHead)) {
+      throw new Error(`本地 ${plan.base} 包含尚未合入远端的提交，无法与远端主分支对齐`);
+    }
+    if (localBase && localBase !== plan.baseHead && occupiedInOtherWorktree(localBaseRef)) {
+      throw new Error(`其他工作树已检出主分支 ${plan.base}，无法与远端主分支对齐`);
+    }
     installHook(run, commonDir);
     run(['switch', '--no-overwrite-ignore', '--no-track', '-c', plan.branch, plan.baseHead]);
-    if (plan.sourceHead !== undefined) return { ...current, head: inspectBranch(plan.branch).head };
-    try {
-      run(['pull', '--ff-only', '--no-rebase', '--no-tags', '--', plan.remote, 'refs/heads/' + plan.base]);
-      return { ...current, head: inspectBranch(plan.branch).head };
-    } catch (error) {
-      // A changed post-checkout hook or worktree is user data; never force a rollback over it.
-      const ref = 'refs/heads/' + plan.branch;
-      if (run(['symbolic-ref', '-q', 'HEAD'], { check: false }).stdout.trim() === ref &&
-          oid(ref) === plan.baseHead && !run(['status', '--porcelain', '--untracked-files=all']).stdout) {
-        run(['switch', '--', plan.position.branch]);
-        run(['update-ref', '-d', ref, plan.baseHead]);
+    if (plan.sourceHead === undefined) {
+      try {
+        run(['pull', '--ff-only', '--no-rebase', '--no-tags', '--', plan.remote, 'refs/heads/' + plan.base]);
+      } catch (error) {
+        // A changed post-checkout hook or worktree is user data; never force a rollback over it.
+        const ref = 'refs/heads/' + plan.branch;
+        if (run(['symbolic-ref', '-q', 'HEAD'], { check: false }).stdout.trim() === ref &&
+            oid(ref) === plan.baseHead && !run(['status', '--porcelain', '--untracked-files=all']).stdout) {
+          run(['switch', '--', plan.position.branch]);
+          run(['update-ref', '-d', ref, plan.baseHead]);
+        }
+        throw error;
       }
-      throw error;
     }
+    const head = inspectBranch(plan.branch).head;
+    const latestLocalBase = directRef(localBaseRef);
+    if (latestLocalBase !== head) {
+      if (latestLocalBase && !ancestorOf(latestLocalBase, head)) {
+        throw new Error(`本地 ${plan.base} 包含尚未合入远端的提交，无法与远端主分支对齐`);
+      }
+      if (latestLocalBase && occupiedInOtherWorktree(localBaseRef)) {
+        throw new Error(`其他工作树已检出主分支 ${plan.base}，无法与远端主分支对齐`);
+      }
+      const zero = '0'.repeat(head.length);
+      run(['update-ref', '--no-deref', localBaseRef, head, latestLocalBase ?? zero]);
+    }
+    const trackingRef = 'refs/remotes/' + plan.remote + '/' + plan.base;
+    if (run(['symbolic-ref', '--quiet', trackingRef], { check: false }).returncode !== 0) {
+      run(['update-ref', '--no-deref', trackingRef, head]);
+    }
+    return { ...current, head, baseHead: head, localBaseHead: head };
   }
   return { planBranch, createBranch };
 }
