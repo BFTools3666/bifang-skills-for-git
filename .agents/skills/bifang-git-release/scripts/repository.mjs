@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { branchDriver, branchType, primaryMergePrefix, refreshOwnedBranchHooks } from './branches.mjs';
+import { assertReadyPullRequest, assertReadyPullRequestTitle } from './pull-request-policy.mjs';
 import { cleanupDriver } from '../../bifang-git-cleanup/scripts/cleanup.mjs';
 import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGit, validateCommitMessage } from '../../desktop-configure-git-commits/scripts/configure_git_commit.mjs';
 
@@ -528,6 +529,7 @@ export function git({ root, initialization = false, env = process.env }) {
     const firstSubject = commits.map(line => line.replace(/^[a-f0-9]+\s+/u, ''))
       .find(subject => !subject.startsWith(primaryMergePrefix)) ?? branch;
     const description = title?.trim() || firstSubject;
+    assertReadyPullRequestTitle(description);
     const prTitle = prefix && !/^[a-z]+(?:\([^)]*\))?!?:\s/u.test(description)
       ? prefix + ': ' + description : description;
     const commitLines = commits.length ? commits.map(line => `- ${line}`).join('\n') : `- ${head.slice(0, 7)}（无新增提交记录）`;
@@ -595,30 +597,47 @@ export function git({ root, initialization = false, env = process.env }) {
 
   const prToolAvailable = remote => Boolean(prTool(remote));
 
+  const prMetadataTool = tool => tool.repoArgs.length ? { ...tool, cli: 'gh', custom: false } : tool;
+
   function openPullRequests(remote, pr, tool = prTool(remote)) {
     if (!tool) throw new Error('请为所选远端配置兼容 gh 的 BIFANG_PR_CLI 以创建 PR');
     if (tool.gitea) return { ...tool, existing: callGitea(tool.gitea, 'open', pr) };
-    const { cli, repoArgs } = tool;
+    const selected = prMetadataTool(tool);
+    const { cli, repoArgs } = selected;
     const listed = runPrCli(cli, ['pr', 'list', ...repoArgs, '--head', pr.head, '--base', pr.base,
-      '--state', 'open', '--json', 'url,number,title,isCrossRepository']);
-    const existing = JSON.parse(listed);
-    if (!Array.isArray(existing)) throw new Error('PR CLI 返回了无效的 PR 列表');
-    return { ...tool, existing: existing.find(pr => pr?.url && pr.isCrossRepository !== true) };
+      '--state', 'open', '--json', 'url,number,title,isCrossRepository,isDraft']);
+    const pulls = JSON.parse(listed);
+    if (!Array.isArray(pulls)) throw new Error('PR CLI 返回了无效的 PR 列表');
+    const existing = pulls.find(pr => pr?.url && pr.isCrossRepository !== true);
+    if (existing) assertReadyPullRequest(existing.isDraft, existing.url);
+    return { ...selected, existing };
+  }
+
+  function verifyReadyPullRequest({ cli, repoArgs }, target, url) {
+    let detail;
+    try {
+      detail = JSON.parse(runPrCli(cli, ['pr', 'view', target, ...repoArgs, '--json', 'isDraft']));
+    } catch (error) {
+      throw new Error('无法核对 PR 草稿状态，请确认 PR CLI 支持 pr view --json isDraft：' + url, { cause: error });
+    }
+    assertReadyPullRequest(detail?.isDraft, url);
   }
 
   function createPullRequest(remote, pr) {
     if (!pr) return { status: 'skipped', reason: '远端为空仓库首次初始化推送，无基线分支可创建 PR' };
+    assertReadyPullRequestTitle(pr.title);
     let temp;
     try {
       const contents = { base: pr.base, head: pr.head, title: pr.title, body: pr.body };
       const tool = prTool(remote);
       if (!tool) {
-        return { status: 'skipped', reason: '远端未识别为 GitHub 或 HTTPS Gitea，且未配置兼容 gh 的 BIFANG_PR_CLI，工作分支已推送，请在远端平台手动创建 PR', ...contents };
+        return { status: 'skipped', reason: '远端未识别为 GitHub 或 HTTPS Gitea，且未配置兼容 gh 的 BIFANG_PR_CLI，工作分支已推送，请在远端平台手动创建 PR 并确认其可供评审', ...contents };
       }
       if (tool.gitea) return { ...callGitea(tool.gitea, 'upsert', pr), ...contents };
-      const { cli, repoArgs, existing } = openPullRequests(remote, pr, tool);
+      const delivery = openPullRequests(remote, pr, tool);
+      const { cli, repoArgs, existing, custom } = delivery;
       const args = ['--title', pr.title];
-      if (tool.custom) args.push('--body', pr.body);
+      if (custom) args.push('--body', pr.body);
       else {
         temp = fs.mkdtempSync(path.join(os.tmpdir(), 'bifang-pr-'));
         const file = path.join(temp, 'body.md');
@@ -626,11 +645,14 @@ export function git({ root, initialization = false, env = process.env }) {
         args.push('--body-file', file);
       }
       if (existing?.url) {
-        runPrCli(cli, ['pr', 'edit', String(existing.number ?? existing.url), ...repoArgs, ...args]);
+        const target = String(existing.number ?? existing.url);
+        runPrCli(cli, ['pr', 'edit', target, ...repoArgs, ...args]);
+        verifyReadyPullRequest(delivery, target, existing.url);
         return { status: 'updated', url: existing.url, number: existing.number, ...contents };
       }
-      const url = runPrCli(cli, ['pr', 'create', ...repoArgs, '--base', pr.base, '--head', pr.head, ...args]);
+      const url = runPrCli(cli, ['pr', 'create', ...repoArgs, '--base', pr.base, '--head', pr.head, '--draft=false', ...args]);
       if (!url) throw new Error('PR CLI 未返回新建 PR 地址');
+      verifyReadyPullRequest(delivery, url, url);
       return { status: 'created', url, ...contents };
     } catch (error) {
       throw new Error('工作分支已推送，但 PR 未确认完成。修复后重新执行 push，会创建或更新同一 PR：' + error.message);
@@ -652,18 +674,21 @@ export function git({ root, initialization = false, env = process.env }) {
     }
     if (tool.gitea) return { url: prResult.url, number: prResult.number, ...callGitea(tool.gitea, 'merge', prResult, head) };
     const { cli, repoArgs } = tool;
+    const review = prMetadataTool(tool);
     const target = String(prResult.number ?? prResult.url);
     const strategies = ['--merge', '--squash', '--rebase'];
     let lastError = '';
     for (const strategy of strategies) {
+      verifyReadyPullRequest(review, target, prResult.url);
       const args = ['pr', 'merge', target, ...repoArgs, strategy, ...(head ? ['--match-head-commit', head] : [])];
       const result = spawnPrCli(cli, args);
       if (result.status === 0) {
         if (repoArgs.length) {
-          const detail = spawnPrCli(cli, ['pr', 'view', target, ...repoArgs, '--json', 'state,headRefOid,mergeCommit']);
+          const detail = spawnPrCli(review.cli, ['pr', 'view', target, ...repoArgs, '--json', 'state,headRefOid,mergeCommit,isDraft']);
           if (detail.status !== 0) throw new Error('GitHub 已接收合并请求，无法核对 PR 合并状态：' + prResult.url);
           let observed;
           try { observed = JSON.parse(detail.stdout); } catch { throw new Error('GitHub 返回无效的 PR 合并状态：' + prResult.url); }
+          assertReadyPullRequest(observed?.isDraft, prResult.url);
           if (head && observed?.headRefOid !== head) throw new Error('GitHub PR 源提交已变化：' + prResult.url);
           if (observed?.state === 'OPEN') {
             return { status: 'pending', reason: 'GitHub 已接收合并请求，PR 仍处于打开状态', url: prResult.url };
@@ -683,10 +708,12 @@ export function git({ root, initialization = false, env = process.env }) {
       lastError = message;
       if (disallowedMergeStrategyPattern.test(message)) continue;
       if (skippedAutoMergePattern.test(message)) {
+        verifyReadyPullRequest(review, target, prResult.url);
         return { status: 'skipped', reason: '当前账号不具备自动合并权限或受仓库策略限制，已略过自动合并：' + message };
       }
       throw new Error('工作分支已推送且 PR 已就绪，但自动合并 PR 失败：' + message);
     }
+    verifyReadyPullRequest(review, target, prResult.url);
     return { status: 'skipped', reason: '仓库不允许默认自动合并策略，已略过自动合并：' + lastError };
   }
 
@@ -948,6 +975,7 @@ export function git({ root, initialization = false, env = process.env }) {
       if (!isRemoteEmpty(remote)) {
         if (pr === null) throw new Error('远端已初始化，请重新预览推送与 PR');
         const target = pr ?? describePullRequest(remote, { branch, head });
+        assertReadyPullRequestTitle(target.title);
         if (target.head !== branch) throw new Error('PR 工作分支与待推送分支不一致');
         if (remoteRefs(remote, ['refs/heads/' + target.base]).get('refs/heads/' + target.base) !== target.baseHead) {
           throw Object.assign(new Error('PR 目标分支已变化，请重新同步后推送'),

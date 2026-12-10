@@ -523,9 +523,14 @@ if (action === 'list') {
   const items = fs.existsSync(file) ? [JSON.parse(fs.readFileSync(file, 'utf8'))] : [];
   console.log(JSON.stringify(items.filter(item => item.state === opt('--state') && item.head === opt('--head'))));
 } else if (action === 'create') {
-  const record = { number: 42, url: 'https://example.invalid/pull/42', state: 'open', head: opt('--head'), base: opt('--base'), title: opt('--title') };
+  if (!args.includes('--draft=false')) process.exit(2);
+  const record = { number: 42, url: 'https://example.invalid/pull/42', state: 'open', head: opt('--head'), base: opt('--base'), title: opt('--title'), isDraft: false };
   fs.writeFileSync(path.join(dir, 'pr.json'), JSON.stringify(record));
   console.log(record.url);
+} else if (action === 'view') {
+  const record = JSON.parse(fs.readFileSync(path.join(dir, 'pr.json'), 'utf8'));
+  if (String(record.number) !== args[0] && record.url !== args[0]) process.exit(2);
+  console.log(JSON.stringify({ ...record, state: record.state.toUpperCase() }));
 } else if (action === 'merge') {
   if (process.env.BIFANG_TEST_MODE === 'denied') {
     console.error('GraphQL: Viewer does not have permission to merge this pull request (403 Forbidden)');

@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { assertReadyPullRequest, assertReadyPullRequestTitle } from './pull-request-policy.mjs';
 
 const oid = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
 const pageSize = 50;
@@ -72,6 +73,7 @@ export async function giteaOperation({ remote, action, pr = {}, head }, { fetche
     return (reply.ok && /^\d+\.\d+\.\d+/u.test(reply.data?.version ?? '')) ||
       (reply.status === 403 && reply.data?.message === 'Only signed in user is allowed to call APIs.');
   }
+  if (action === 'open' || action === 'upsert') assertReadyPullRequestTitle(pr.title);
 
   const authorization = authorize(remote);
   const repoUrl = baseUrl + '/repos/' + target.slug;
@@ -88,6 +90,11 @@ export async function giteaOperation({ remote, action, pr = {}, head }, { fetche
     if (!Number.isSafeInteger(pull.number) || pull.number < 1) throw new Error('Gitea 未返回有效的 PR 编号');
     return { number: pull.number, url: target.repository + '/pulls/' + pull.number };
   }
+  function readySummary(pull) {
+    const result = summary(pull);
+    assertReadyPullRequest(pull.draft, result.url);
+    return result;
+  }
   async function find(state) {
     const query = new URLSearchParams({ state: state === 'merged' ? 'closed' : 'open', base_branch: pr.base, limit: String(pageSize) });
     for (let page = 1; ; page += 1) {
@@ -96,6 +103,7 @@ export async function giteaOperation({ remote, action, pr = {}, head }, { fetche
       if (!Array.isArray(pulls)) throw new Error('Gitea 未返回有效的 PR 列表');
       const pull = pulls.find(item => matches(item) && (state !== 'merged' ||
         (item.merged === true && item.head.sha === head && oid.test(item.merge_commit_sha))));
+      if (pull && state === 'open') readySummary(pull);
       if (pull || pulls.length < pageSize) return pull ?? null;
     }
   }
@@ -114,7 +122,7 @@ export async function giteaOperation({ remote, action, pr = {}, head }, { fetche
       try {
         const created = await api(pullsUrl, '创建 PR', 'POST', { ...body, base: pr.base, head: pr.head });
         if (!matches(created) || created.state !== 'open') throw new Error('Gitea 返回的 PR 源分支、目标或状态不符合预期');
-        return { status: 'created', ...summary(created) };
+        return { status: 'created', ...readySummary(created) };
       } catch (error) {
         if (![409, 422].includes(error.status)) throw error;
         existing = await find('open');
@@ -126,7 +134,7 @@ export async function giteaOperation({ remote, action, pr = {}, head }, { fetche
     if (!matches(updated) || updated.number !== identified.number || updated.state !== 'open') {
       throw new Error('Gitea PR 更新时源分支、目标或状态已变化');
     }
-    return { status: 'updated', ...identified };
+    return { status: 'updated', ...readySummary(updated) };
   }
   if (action !== 'merge' || !Number.isSafeInteger(pr.number) || pr.number < 1 || !oid.test(head)) {
     throw new Error('Gitea PR 合并需要核对编号和分支提交');
@@ -139,9 +147,11 @@ export async function giteaOperation({ remote, action, pr = {}, head }, { fetche
     if (pull?.number !== pr.number || !matches(pull) || pull.head.sha !== head || pull.state !== 'open') {
       throw new Error('Gitea PR 的源分支、提交或状态已变化');
     }
+    readySummary(pull);
   }
   let pull = await api(pullUrl, '读取 PR');
   for (let attempt = 0; attempt < 4 && pull?.state === 'open' && pull.mergeable === false; attempt += 1) {
+    requireExpectedHead(pull);
     await delay(400);
     pull = await api(pullUrl, '读取 PR');
   }
@@ -157,13 +167,11 @@ export async function giteaOperation({ remote, action, pr = {}, head }, { fetche
       do: strategy, head_commit_id: head, delete_branch_after_merge: false, merge_when_checks_succeed: false,
     });
   } catch (error) {
-    if (error.status === 409) {
-      const current = await api(pullUrl, '核对合并冲突');
-      if (confirmed(current)) return { status: 'merged', ...summary(current) };
-      requireExpectedHead(current);
-      return { status: 'skipped', reason: 'Gitea 拒绝本次合并请求（HTTP 409），源提交仍与待合并提交一致' };
-    }
-    if (![401, 403, 405].includes(error.status)) throw error;
+    if (![401, 403, 405, 409].includes(error.status)) throw error;
+    const current = await api(pullUrl, '核对合并受阻后的 PR');
+    if (confirmed(current)) return { status: 'merged', ...summary(current) };
+    requireExpectedHead(current);
+    if (error.status === 409) return { status: 'skipped', reason: 'Gitea 拒绝本次合并请求（HTTP 409），源提交仍与待合并提交一致' };
     return { status: 'skipped', reason: error.message + '，服务端拒绝自动合并' };
   }
   const observed = await api(pullUrl, '核对合并结果');

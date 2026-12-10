@@ -27,7 +27,9 @@ node scripts/harness.mjs branch start --root <根目录> --project <成员> --ty
 
 本地提交完成后，直接运行 `push --root <根目录> --project <成员> --remote <远端名> [--base <目标分支>] [--pr-title <标题>] [--pr-body <正文>]`，无需 `--apply`。命令同步远端主分支，通过门禁后推送工作分支、创建或更新同一源分支和目标分支的 PR 并尝试自动合并。默认执行时若发现远端主分支前进，自动重新同步并运行门禁，最多三次尝试。按 `--apply` 摘要执行时遇到主分支移动，需重新预览。非空远端的 `main` 和 `master` 通过 PR 合入。
 
-GitHub 使用已登录的 `gh`，覆盖 CLI 也须支持 `pr view` 核验合并状态。Gitea HTTPS 远端使用 Git 已保存的 HTTPS 凭据。其他远端可通过 `BIFANG_PR_CLI` 提供兼容 `gh` 的命令，只有服务端确认合并完成时，`pr merge` 才应成功退出。建 PR 和合并均受远端权限及仓库规则约束。
+GitHub 由已登录的 `gh` 查询、创建和更新 PR，并核验合并结果。GitHub 的合并命令支持 `BIFANG_PR_CLI` 覆盖。Gitea HTTPS 远端使用 Git 已保存的 HTTPS 凭据。其他远端可通过 `BIFANG_PR_CLI` 提供兼容 `gh` 的命令，只有服务端确认合并完成时，`pr merge` 才应成功退出。建 PR 和合并均受远端权限及仓库规则约束。
+
+提交仅创建或更新可供评审的 PR，标题禁止使用 `WIP:`、`[WIP]` 等草稿标记。`gh` 和兼容 CLI 须支持 `pr create --draft=false`，并通过 `pr list` 和 `pr view` 提供 `isDraft`。Gitea API 须提供 `draft` 状态。已有草稿 PR 或状态无法核实时，在推送前停止并保留原 PR 和工作分支。创建或更新后及合并前重新核对状态，通过后才继续合并和清理。GitHub 合并后也通过 `pr view` 核验结果。
 
 文件合并冲突保留在当前工作分支。在原分支用 `git status --short` 及 `git diff --cc` 定位，再按需用 `git show :1:<路径>`、`git show :2:<路径>` 和 `git show :3:<路径>` 检查共同版本和双方改动。按明确的业务意图解决后，运行 `git add -- <已解决路径>` 和 `git merge --continue`，直接重跑同一个 `push`，沿用原分支和已有 PR。无交互终端可用 `git -c core.editor=true merge --continue` 沿用合并说明。只有无法确定业务取舍时才请用户确认，并保留合并现场。
 

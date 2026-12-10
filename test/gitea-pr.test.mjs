@@ -16,7 +16,7 @@ const head = 'a'.repeat(40);
 const mergeHead = 'b'.repeat(40);
 const pr = { base: 'main', head: 'feature', title: 'Feature', body: 'Details' };
 const repository = { full_name: 'alice/project' };
-const pull = { number: 7, state: 'open', mergeable: true, head: { ref: pr.head, sha: head, repo: repository }, base: { ref: pr.base, repo: repository } };
+const pull = { number: 7, state: 'open', draft: false, mergeable: true, head: { ref: pr.head, sha: head, repo: repository }, base: { ref: pr.base, repo: repository } };
 const merged = { ...pull, state: 'closed', merged: true, merge_commit_sha: mergeHead };
 const json = (data, status = 200) => Response.json(data, { status });
 
@@ -80,6 +80,35 @@ test('native Gitea uses only the same repository PR and confirms an SHA-guarded 
   assert.equal(redirect.calls.length, 1);
 });
 
+test('native Gitea blocks draft titles, draft PRs and an unverifiable draft state', async () => {
+  const title = simulate();
+  await assert.rejects(giteaOperation({ remote, action: 'upsert', pr: { ...pr, title: '[WIP] In progress' } }, title), /草稿/u);
+  assert.equal(title.calls.length, 0);
+
+  const draft = { ...pull, draft: true, mergeable: false };
+  for (const action of ['open', 'upsert']) {
+    const existing = simulate(json([draft]));
+    await assert.rejects(giteaOperation({ remote, action, pr }, existing), /草稿/u);
+    assert.deepEqual(existing.calls.map(call => call.method), ['GET']);
+  }
+  await assert.rejects(giteaOperation({ remote, action: 'open', pr }, simulate(json([{ ...pull, draft: undefined }]))), /无法确认 PR 是否为草稿/u);
+
+  const created = simulate(json([]), json(draft, 201));
+  await assert.rejects(giteaOperation({ remote, action: 'upsert', pr }, created), /草稿/u);
+  assert.deepEqual(created.calls.map(call => call.method), ['GET', 'POST']);
+  const updated = simulate(json([pull]), json(draft));
+  await assert.rejects(giteaOperation({ remote, action: 'upsert', pr }, updated), /草稿/u);
+  assert.deepEqual(updated.calls.map(call => call.method), ['GET', 'PATCH']);
+
+  const input = { remote, action: 'merge', pr: { ...pr, number: 7 }, head };
+  const preflight = simulate(json(draft));
+  await assert.rejects(giteaOperation(input, preflight), /草稿/u);
+  assert.deepEqual(preflight.calls.map(call => call.method), ['GET']);
+  const raced = simulate(json(pull), json({ allow_merge_commits: true }), new Response(null, { status: 405 }), json(draft));
+  await assert.rejects(giteaOperation(input, raced), /草稿/u);
+  assert.deepEqual(raced.calls.map(call => call.method), ['GET', 'GET', 'POST', 'GET']);
+});
+
 test('GitHub CLI reports pending until GitHub returns a real merge, including CLI overrides', { skip: process.platform === 'win32' }, t => {
   const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'bifang-github-pr-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -89,7 +118,7 @@ test('GitHub CLI reports pending until GitHub returns a real merge, including CL
   fs.writeFileSync(path.join(directory, 'gh'), `#!/usr/bin/env node
 const [, , category, action] = process.argv;
 if (category !== 'pr' || !['merge', 'view'].includes(action)) process.exit(1);
-if (action === 'view') console.log(JSON.stringify({ state: process.env.BIFANG_TEST_PR_STATE, headRefOid: '${head}', mergeCommit: { oid: '${mergeHead}' } }));
+if (action === 'view') console.log(JSON.stringify({ isDraft: false, state: process.env.BIFANG_TEST_PR_STATE, headRefOid: '${head}', mergeCommit: { oid: '${mergeHead}' } }));
 `, { mode: 0o755 });
   const env = { ...process.env, BIFANG_PR_CLI: '', PATH: directory + path.delimiter + process.env.PATH, BIFANG_TEST_PR_STATE: 'OPEN' };
   const driver = git({ root: directory, env });
