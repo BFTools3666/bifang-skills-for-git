@@ -222,8 +222,11 @@ test('sync folds the latest remote master into an existing classified branch wit
 
 test('sync fast-forwards protected branches and preserves local history and merge conflict state', t => {
   const { root, driver, run, write, bob, base } = fixture(t, 'main');
+  const reviewedMain = run(root, 'rev-parse', 'HEAD');
   const upstream = write(bob, 'fast-forward', 'Advance main');
   run(bob, 'push', 'origin', base);
+  assert.throws(() => driver.syncPrimary({ expectedBaseHead: reviewedMain }), /目标分支已变化，请重新预览/u);
+  assert.equal(run(root, 'rev-parse', 'HEAD'), reviewedMain);
   assert.equal(driver.syncPrimary({}).head, upstream);
   const { branch } = driver.createBranch(driver.planBranch({ type: 'fixed', summary: 'conflict', date: '2026-12-01' }));
   run(root, 'switch', base);
@@ -235,7 +238,9 @@ test('sync fast-forwards protected branches and preserves local history and merg
   assert.equal(run(root, 'status', '--porcelain'), '');
   run(root, 'switch', branch);
   run(root, 'merge', '--ff-only', base);
-  assert.throws(() => driver.syncPrimary({}), /Merge conflict/u);
+  assert.throws(() => driver.syncPrimary({}), {
+    code: 'BIFANG_MERGE_CONFLICT', conflicts: ['initial'], message: /保留本地合并现场.*\n- "initial"\n.*merge --continue/u,
+  });
   assert.equal(run(root, 'rev-parse', 'HEAD'), local);
   assert.equal(run(root, 'rev-parse', 'MERGE_HEAD'), later);
   assert.match(run(root, 'status', '--porcelain'), /^UU initial$/u);

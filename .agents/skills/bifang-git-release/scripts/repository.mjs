@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { branchDriver, branchType, primaryMergePrefix, refreshOwnedBranchHooks } from './branches.mjs';
 import { cleanupDriver } from '../../bifang-git-cleanup/scripts/cleanup.mjs';
 import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGit, validateCommitMessage } from '../../desktop-configure-git-commits/scripts/configure_git_commit.mjs';
@@ -10,6 +11,7 @@ import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGi
 const protectedBranches = new Set(['main', 'master']);
 const releaseChannels = new Set(['test', 'beta', 'release']);
 const exactPathCase = ['-c', 'core.ignorecase=false'];
+const giteaScript = fileURLToPath(new URL('./gitea-pr.mjs', import.meta.url));
 
 /** 去掉会把命令重定向到其他仓库的 GIT_* 变量。 */
 function isolatedEnvironment(env = process.env) {
@@ -399,7 +401,7 @@ export function git({ root, initialization = false, env = process.env }) {
     return directRef(tracking);
   }
 
-  function syncPrimary({ remote: requestedRemote, base: requestedBase }) {
+  function syncPrimary({ remote: requestedRemote, base: requestedBase, expectedBaseHead }) {
     if (requestedBase !== undefined && !protectedBranches.has(requestedBase)) throw new Error('开发来源须为远端 main 或 master');
     const initial = branchPosition(undefined, { baseline: true });
     const remotes = remoteNames();
@@ -411,6 +413,7 @@ export function git({ root, initialization = false, env = process.env }) {
     if (!heads.has('refs/heads/' + base)) throw new Error('远端不存在所选 main 或 master：' + (base ?? remote));
     const baseHead = fetchTrackingBranch(remote, base);
     if (!baseHead) throw new Error('无法获取远端主分支提交：' + remote + '/' + base);
+    if (expectedBaseHead !== undefined && baseHead !== expectedBaseHead) throw new Error('PR 目标分支已变化，请重新预览推送');
     const current = branchPosition(undefined, { baseline: true });
     if (current.branch !== initial.branch || current.head !== initial.head) throw new Error('本地分支或提交在同步时发生变化，请重试');
     const details = { ...current, remote, base, baseHead };
@@ -425,8 +428,17 @@ export function git({ root, initialization = false, env = process.env }) {
     const mergeEnvironment = { ...env, GIT_CONFIG_COUNT: String(configIndex + 1),
       ['GIT_CONFIG_KEY_' + configIndex]: 'branch.' + current.branch + '.mergeOptions',
       ['GIT_CONFIG_VALUE_' + configIndex]: '' };
-    run(['--no-replace-objects', 'merge', fastForwardOnly ? '--ff-only' : '--ff', '--no-edit', '--no-autostash', '--no-squash', '--commit',
-      '--no-overwrite-ignore', '-m', primaryMergePrefix + remote + '/' + base, baseHead], { env: mergeEnvironment });
+    try {
+      run(['--no-replace-objects', 'merge', fastForwardOnly ? '--ff-only' : '--ff', '--no-edit', '--no-autostash', '--no-squash', '--commit',
+        '--no-overwrite-ignore', '-m', primaryMergePrefix + remote + '/' + base, baseHead], { env: mergeEnvironment });
+    } catch (error) {
+      const conflicts = run(['diff', '--name-only', '--diff-filter=U', '-z']).stdout.split('\0').filter(Boolean);
+      if (!conflicts.length) throw error;
+      throw Object.assign(new Error(`合入 ${remote}/${base} 时遇到内容冲突，Git 已保留本地合并现场。` +
+        `\n${conflicts.map(file => '- ' + JSON.stringify(file)).join('\n')}` +
+        '\n核对双方改动并解决冲突，对解决文件运行 git add，使用 git -c core.editor=true merge --continue 完成合并，再重跑原命令。',
+      { cause: error }), { code: 'BIFANG_MERGE_CONFLICT', conflicts });
+    }
     const { branch, head } = branchPosition(undefined, { baseline: true });
     if (branch !== current.branch || !head || !ancestorOf(baseHead, head)) throw new Error('同步后无法确认本地分支包含远端主分支提交');
     return { status: 'synchronized', ...details, head };
@@ -557,39 +569,62 @@ export function git({ root, initialization = false, env = process.env }) {
     return result.stdout.trim();
   }
 
-  // 非 GitHub 远端且未配置 PR CLI 时只推送分支，PR 交给远端平台手动创建。
-  const prToolAvailable = remote => Boolean(env.BIFANG_PR_CLI || githubRepoSlug(remoteUrl(remote)));
+  function callGitea(remote, action, pr, head) {
+    const result = spawnSync(process.execPath, [giteaScript], {
+      cwd: repo.root, env: isolatedEnvironment(env), timeout: 45000, maxBuffer: 1024 * 1024, encoding: 'utf8',
+      input: JSON.stringify({ remote, action, pr, head }),
+    });
+    if (result.status !== 0) throw new Error('Gitea PR 处理进程失败');
+    let reply;
+    try { reply = JSON.parse(result.stdout); } catch { throw new Error('Gitea PR 处理进程返回无效结果'); }
+    if (reply?.error) throw new Error(reply.error);
+    return reply;
+  }
 
-  function openPullRequests(remote, pr) {
-    const repoSlug = githubRepoSlug(remoteUrl(remote));
-    if (!env.BIFANG_PR_CLI && !repoSlug) throw new Error('请为所选远端配置兼容 gh 的 BIFANG_PR_CLI 以创建 PR');
-    const cli = env.BIFANG_PR_CLI || 'gh';
-    const repoArgs = repoSlug ? ['--repo', repoSlug] : [];
+  const giteaHosts = new Map();
+  function prTool(remote) {
+    const url = remoteUrl(remote);
+    const repoSlug = githubRepoSlug(url);
+    if (env.BIFANG_PR_CLI || repoSlug) {
+      return { cli: env.BIFANG_PR_CLI || 'gh', repoArgs: repoSlug ? ['--repo', repoSlug] : [], custom: Boolean(env.BIFANG_PR_CLI) };
+    }
+    if (!url.startsWith('https://')) return null;
+    if (!giteaHosts.has(url)) giteaHosts.set(url, callGitea(url, 'detect'));
+    return giteaHosts.get(url) ? { gitea: url } : null;
+  }
+
+  const prToolAvailable = remote => Boolean(prTool(remote));
+
+  function openPullRequests(remote, pr, tool = prTool(remote)) {
+    if (!tool) throw new Error('请为所选远端配置兼容 gh 的 BIFANG_PR_CLI 以创建 PR');
+    if (tool.gitea) return { ...tool, existing: callGitea(tool.gitea, 'open', pr) };
+    const { cli, repoArgs } = tool;
     const listed = runPrCli(cli, ['pr', 'list', ...repoArgs, '--head', pr.head, '--base', pr.base,
       '--state', 'open', '--json', 'url,number,title,isCrossRepository']);
     const existing = JSON.parse(listed);
     if (!Array.isArray(existing)) throw new Error('PR CLI 返回了无效的 PR 列表');
-    return { cli, repoArgs, existing: existing.find(pr => pr?.url && pr.isCrossRepository !== true) };
+    return { ...tool, existing: existing.find(pr => pr?.url && pr.isCrossRepository !== true) };
   }
 
   function createPullRequest(remote, pr) {
     if (!pr) return { status: 'skipped', reason: '远端为空仓库首次初始化推送，无基线分支可创建 PR' };
-    if (!prToolAvailable(remote)) {
-      return { status: 'skipped', reason: '远端不是 GitHub 且未配置兼容 gh 的 BIFANG_PR_CLI，工作分支已推送，请在远端平台手动创建 PR',
-        base: pr.base, head: pr.head, title: pr.title, body: pr.body };
-    }
     let temp;
     try {
-      const { cli, repoArgs, existing } = openPullRequests(remote, pr);
+      const contents = { base: pr.base, head: pr.head, title: pr.title, body: pr.body };
+      const tool = prTool(remote);
+      if (!tool) {
+        return { status: 'skipped', reason: '远端未识别为 GitHub 或 HTTPS Gitea，且未配置兼容 gh 的 BIFANG_PR_CLI，工作分支已推送，请在远端平台手动创建 PR', ...contents };
+      }
+      if (tool.gitea) return { ...callGitea(tool.gitea, 'upsert', pr), ...contents };
+      const { cli, repoArgs, existing } = openPullRequests(remote, pr, tool);
       const args = ['--title', pr.title];
-      if (env.BIFANG_PR_CLI) args.push('--body', pr.body);
+      if (tool.custom) args.push('--body', pr.body);
       else {
         temp = fs.mkdtempSync(path.join(os.tmpdir(), 'bifang-pr-'));
         const file = path.join(temp, 'body.md');
         fs.writeFileSync(file, pr.body, { mode: 0o600 });
         args.push('--body-file', file);
       }
-      const contents = { base: pr.base, head: pr.head, title: pr.title, body: pr.body };
       if (existing?.url) {
         runPrCli(cli, ['pr', 'edit', String(existing.number ?? existing.url), ...repoArgs, ...args]);
         return { status: 'updated', url: existing.url, number: existing.number, ...contents };
@@ -598,7 +633,7 @@ export function git({ root, initialization = false, env = process.env }) {
       if (!url) throw new Error('PR CLI 未返回新建 PR 地址');
       return { status: 'created', url, ...contents };
     } catch (error) {
-      throw new Error('工作分支已推送，但 PR 未确认完成。修复后重新预览并应用 push，会创建或更新同一 PR：' + error.message);
+      throw new Error('工作分支已推送，但 PR 未确认完成。修复后重新执行 push，会创建或更新同一 PR：' + error.message);
     } finally {
       if (temp) fs.rmSync(temp, { recursive: true, force: true });
     }
@@ -611,12 +646,12 @@ export function git({ root, initialization = false, env = process.env }) {
     if (!prResult || prResult.status === 'skipped') {
       return { status: 'skipped', reason: prResult?.reason ?? '未创建 PR，跳过自动合并' };
     }
-    if (!prToolAvailable(remote)) {
+    const tool = prTool(remote);
+    if (!tool) {
       return { status: 'skipped', reason: '未配置可用的 PR CLI，已略过自动合并' };
     }
-    const repoSlug = githubRepoSlug(remoteUrl(remote));
-    const cli = env.BIFANG_PR_CLI || 'gh';
-    const repoArgs = repoSlug ? ['--repo', repoSlug] : [];
+    if (tool.gitea) return { url: prResult.url, number: prResult.number, ...callGitea(tool.gitea, 'merge', prResult, head) };
+    const { cli, repoArgs } = tool;
     const target = String(prResult.number ?? prResult.url);
     const strategies = ['--merge', '--squash', '--rebase'];
     let lastError = '';
@@ -624,6 +659,19 @@ export function git({ root, initialization = false, env = process.env }) {
       const args = ['pr', 'merge', target, ...repoArgs, strategy, ...(head ? ['--match-head-commit', head] : [])];
       const result = spawnPrCli(cli, args);
       if (result.status === 0) {
+        if (repoArgs.length) {
+          const detail = spawnPrCli(cli, ['pr', 'view', target, ...repoArgs, '--json', 'state,headRefOid,mergeCommit']);
+          if (detail.status !== 0) throw new Error('GitHub 已接收合并请求，无法核对 PR 合并状态：' + prResult.url);
+          let observed;
+          try { observed = JSON.parse(detail.stdout); } catch { throw new Error('GitHub 返回无效的 PR 合并状态：' + prResult.url); }
+          if (head && observed?.headRefOid !== head) throw new Error('GitHub PR 源提交已变化：' + prResult.url);
+          if (observed?.state === 'OPEN') {
+            return { status: 'pending', reason: 'GitHub 已接收合并请求，PR 仍处于打开状态', url: prResult.url };
+          }
+          if (observed?.state !== 'MERGED' || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u.test(observed.mergeCommit?.oid)) {
+            throw new Error('GitHub 未确认 PR 合并：' + prResult.url);
+          }
+        }
         return {
           status: 'merged',
           strategy: strategy.slice(2),
@@ -730,11 +778,18 @@ export function git({ root, initialization = false, env = process.env }) {
   }
 
   function mergedPullRequest(remote, base, baseHead, branch, head) {
-    const slug = githubRepoSlug(remoteUrl(remote));
-    if (!env.BIFANG_PR_CLI && !slug) return null;
-    const args = ['pr', 'list', ...(slug ? ['--repo', slug] : []), '--base', base, '--head', branch, '--state', 'merged',
+    let tool;
+    try {
+      tool = prTool(remote);
+      if (tool?.gitea) {
+        const merged = callGitea(tool.gitea, 'merged', { base, head: branch }, head);
+        return merged && ancestorOf(merged.mergeHead, baseHead) ? { number: merged.number, mergeHead: merged.mergeHead } : null;
+      }
+    } catch { return null; }
+    if (!tool) return null;
+    const args = ['pr', 'list', ...tool.repoArgs, '--base', base, '--head', branch, '--state', 'merged',
       '--json', 'number,headRefName,headRefOid,baseRefName,mergeCommit,isCrossRepository'];
-    const result = spawnPrCli(env.BIFANG_PR_CLI || 'gh', args);
+    const result = spawnPrCli(tool.cli, args);
     if (result.status !== 0) return null;
     let pulls;
     try { pulls = JSON.parse(result.stdout); } catch { return null; }
@@ -893,8 +948,10 @@ export function git({ root, initialization = false, env = process.env }) {
       if (!isRemoteEmpty(remote)) {
         if (pr === null) throw new Error('远端已初始化，请重新预览推送与 PR');
         const target = pr ?? describePullRequest(remote, { branch, head });
-        if (target.head !== branch || remoteRefs(remote, ['refs/heads/' + target.base]).get('refs/heads/' + target.base) !== target.baseHead) {
-          throw new Error('PR 分支已变化，请重新预览');
+        if (target.head !== branch) throw new Error('PR 工作分支与待推送分支不一致');
+        if (remoteRefs(remote, ['refs/heads/' + target.base]).get('refs/heads/' + target.base) !== target.baseHead) {
+          throw Object.assign(new Error('PR 目标分支已变化，请重新同步后推送'),
+            { code: protectedBranches.has(target.base) ? 'BIFANG_PR_BASE_CHANGED' : 'BIFANG_PR_TARGET_CHANGED' });
         }
         if (prToolAvailable(remote)) openPullRequests(remote, target);
       } else if (pr) {
