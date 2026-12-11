@@ -4,7 +4,7 @@
 
 - [`git.commits`](.agents/skills/desktop-configure-git-commits/SKILL.md) 提供仓库级提交身份、提交模板与中文提交消息校验。提交消息校验脚本可直接使用。
 - [`git.release`](.agents/skills/bifang-git-release/SKILL.md) 为 Harness 下游项目提供基线提交、需求/修复/重构分类建分支（同时对齐本地与远端主分支）、同步主分支与推送并创建或更新 PR、尝试自动合并及切回主分支清理业务分支，并配合发布流程管理标签、目标分支及远端引用复核。下游项目的非空远端禁止直推 `main` 或 `master`，PR 描述本次改动内容。
-  用户说「提交」时，提交本轮改动后直接运行 `push`。命令同步主分支，门禁通过后推送工作分支、创建或更新可供评审的 PR 并尝试自动合并。发现已有草稿 PR 或状态无法确认时停止推送。GitHub 使用 `gh`，Gitea HTTPS 使用已保存的 Git HTTPS 凭据，其他远端可配置兼容 `gh` 的 `BIFANG_PR_CLI`。以 `pullRequest`、`merge` 和 `cleanup` 核对实际结果。遇到文件合并冲突，解决后在原工作分支重跑同一个 `push`，沿用已有 PR。「仅本地提交」在本地提交后结束。
+  用户说「提交」时，提交本轮改动后直接运行 `push`。命令同步主分支，门禁通过后推送工作分支、创建或更新可供评审的 PR 并尝试自动合并。同仓工作分支发出的任意开放 PR 为草稿或状态无法确认时，停止推送并保留原 PR 和工作分支。GitHub 使用 `gh pr create --draft=false`，HTTPS Gitea 使用原生 API。其他远端由用户创建可评审的 PR，兼容 `gh` 的 `BIFANG_PR_CLI` 用于复用和合并。以 `pullRequest`、`merge` 和 `cleanup` 核对实际结果，服务端确认合并后才能清理远端工作分支。遇到文件合并冲突，解决后在原工作分支重跑同一个 `push`，沿用已有 PR。「仅本地提交」在本地提交后结束。
 
 - [`git.cleanup`](.agents/skills/bifang-git-cleanup/SKILL.md) 预览并删除已完整合入远端主分支且没有独立改动的本地及远端分支。
 

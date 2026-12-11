@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { giteaOperation } from '../.agents/skills/bifang-git-release/scripts/gitea-pr.mjs';
 import { git } from '../.agents/skills/bifang-git-release/scripts/repository.mjs';
 
@@ -50,7 +51,7 @@ test('auto detection distinguishes signed-in-only Gitea, unsupported services an
 });
 
 test('native Gitea uses only the same repository PR and confirms an SHA-guarded merge', async () => {
-  const fork = { ...pull, number: 6, head: { ...pull.head, repo: { full_name: 'bob/project' } } };
+  const fork = { ...pull, number: 6, draft: true, head: { ...pull.head, repo: { full_name: 'bob/project' } } };
   const create = simulate(json([fork]), json(pull, 201));
   assert.deepEqual(await giteaOperation({ remote, action: 'upsert', pr }, create), { status: 'created', url: link, number: 7 });
   assert.deepEqual(create.calls[1], { url: pullUrl, method: 'POST', body: { title: pr.title, body: pr.body, base: pr.base, head: pr.head } });
@@ -107,6 +108,54 @@ test('native Gitea blocks draft titles, draft PRs and an unverifiable draft stat
   const raced = simulate(json(pull), json({ allow_merge_commits: true }), new Response(null, { status: 405 }), json(draft));
   await assert.rejects(giteaOperation(input, raced), /草稿/u);
   assert.deepEqual(raced.calls.map(call => call.method), ['GET', 'GET', 'POST', 'GET']);
+
+  for (const [draftState, message] of [[true, /禁止提交草稿 PR/u], [undefined, /无法确认 PR 是否为草稿/u]]) {
+    const result = simulate(json(pull), json({ allow_merge_commits: true }), new Response(null, { status: 204 }),
+      json({ ...merged, draft: draftState }));
+    await assert.rejects(giteaOperation(input, result), message);
+  }
+});
+
+test('native Gitea checks drafts on other bases before reusing a ready PR on the requested base', async () => {
+  const otherBase = { ...pull, number: 8, base: { ...pull.base, ref: 'master' } };
+  const opened = simulate(json([otherBase, pull]));
+  assert.deepEqual(await giteaOperation({ remote, action: 'open', pr }, opened), { number: 7, url: link });
+  const created = simulate(json([otherBase]), json(pull, 201));
+  assert.deepEqual(await giteaOperation({ remote, action: 'upsert', pr }, created), { status: 'created', number: 7, url: link });
+
+  const firstPage = Response.json([pull], { headers: { Link: `<${pullUrl}?page=2>; rel="next"` } });
+  const draft = simulate(firstPage, json([{ ...otherBase, draft: true }]));
+  await assert.rejects(giteaOperation({ remote, action: 'open', pr }, draft), /禁止提交草稿 PR.*\/pulls\/8/u);
+  assert.deepEqual(draft.calls.map(call => {
+    const { searchParams } = new URL(call.url);
+    assert.equal(searchParams.has('base_branch'), false);
+    return searchParams.get('page');
+  }), ['1', '2']);
+});
+
+test('native HTTPS Gitea creates a ready PR without invoking the configured custom CLI', t => {
+  const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'bifang-gitea-pr-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const stub = path.join(directory, 'fetch.mjs');
+  fs.writeFileSync(stub, `import assert from 'node:assert/strict';
+globalThis.fetch = async (url, { method, body, headers }) => {
+  if (url === '${endpoint}/version') return Response.json({ version: '1.25.5' });
+  assert.equal(headers.Authorization, 'Basic ' + Buffer.from('fixture:fixture').toString('base64'));
+  if (method === 'GET' && url.startsWith('${pullUrl}?')) return Response.json([]);
+  assert.equal(method, 'POST');
+  assert.equal(url, '${pullUrl}');
+  assert.deepEqual(JSON.parse(body), ${JSON.stringify(pr)});
+  return Response.json(${JSON.stringify(pull)}, { status: 201 });
+};
+`);
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(directory, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
+    BIFANG_PR_CLI: path.join(directory, 'unused-pr-cli'), NODE_OPTIONS: '--import=' + pathToFileURL(stub).href };
+  const exec = (...args) => execFileSync('git', args, { cwd: directory, env, stdio: 'ignore' });
+  exec('init', '--template=');
+  exec('remote', 'add', 'origin', remote);
+  exec('config', 'credential.helper', '!f() { printf "%s\\n" username=fixture password=fixture; }; f');
+  const driver = git({ root: directory, env });
+  assert.deepEqual(driver.createPullRequest('origin', pr), { status: 'created', url: link, number: 7, ...pr });
 });
 
 test('GitHub CLI reports pending until GitHub returns a real merge, including CLI overrides', { skip: process.platform === 'win32' }, t => {

@@ -510,6 +510,9 @@ test('mergePullRequest falls back to squash when merge commits are disallowed, s
   const { scratch, env, root, bob, driver, write, run, base } = fixture(t, 'main');
   const prDirectory = path.join(scratch, 'prs');
   fs.mkdirSync(prDirectory);
+  const recordPath = path.join(prDirectory, 'pr.json');
+  const seedReadyPr = ({ head, base: baseRefName }) => fs.writeFileSync(recordPath,
+    JSON.stringify({ number: 42, url: 'https://example.invalid/pull/42', state: 'open', head, baseRefName, isDraft: false }));
   const mockCli = path.join(scratch, 'pr-cli.mjs');
   fs.writeFileSync(mockCli, `#!/usr/bin/env node
 import fs from 'node:fs';
@@ -518,19 +521,15 @@ const [pr, action, ...args] = process.argv.slice(2);
 if (pr !== 'pr') process.exit(2);
 const dir = process.env.BIFANG_TEST_PR_DIR;
 const opt = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const file = path.join(dir, 'pr.json');
 if (action === 'list') {
-  const file = path.join(dir, 'pr.json');
   const items = fs.existsSync(file) ? [JSON.parse(fs.readFileSync(file, 'utf8'))] : [];
   console.log(JSON.stringify(items.filter(item => item.state === opt('--state') && item.head === opt('--head'))));
-} else if (action === 'create') {
-  if (!args.includes('--draft=false')) process.exit(2);
-  const record = { number: 42, url: 'https://example.invalid/pull/42', state: 'open', head: opt('--head'), base: opt('--base'), title: opt('--title'), isDraft: false };
-  fs.writeFileSync(path.join(dir, 'pr.json'), JSON.stringify(record));
-  console.log(record.url);
-} else if (action === 'view') {
-  const record = JSON.parse(fs.readFileSync(path.join(dir, 'pr.json'), 'utf8'));
+} else if (action === 'edit' || action === 'view') {
+  const record = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (String(record.number) !== args[0] && record.url !== args[0]) process.exit(2);
-  console.log(JSON.stringify({ ...record, state: record.state.toUpperCase() }));
+  if (action === 'edit') fs.writeFileSync(file, JSON.stringify({ ...record, title: opt('--title') }));
+  else console.log(JSON.stringify({ ...record, state: record.state.toUpperCase() }));
 } else if (action === 'merge') {
   if (process.env.BIFANG_TEST_MODE === 'denied') {
     console.error('GraphQL: Viewer does not have permission to merge this pull request (403 Forbidden)');
@@ -540,8 +539,11 @@ if (action === 'list') {
     console.error('GraphQL: Merge commits are not allowed on this repository.');
     process.exit(1);
   }
+  const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const headRefOid = opt('--match-head-commit');
+  fs.writeFileSync(file, JSON.stringify({ ...record, state: 'merged', headRefOid, mergeCommit: { oid: headRefOid } }));
   console.log('Merged');
-}
+} else process.exit(2);
 `, { mode: 0o755 });
   env.BIFANG_PR_CLI = mockCli;
   env.BIFANG_TEST_PR_DIR = prDirectory;
@@ -551,9 +553,11 @@ if (action === 'list') {
   const head1 = write(root, 'a.txt', 'Feature A');
   const pr1 = driver.describePullRequest('origin', { branch: task1.branch, head: head1 });
   driver.pushBranch('origin', { branch: task1.branch, head: head1 }, pr1);
-  const created1 = driver.createPullRequest('origin', pr1);
+  seedReadyPr(pr1);
+  const updated1 = driver.createPullRequest('origin', pr1);
+  assert.equal(updated1.status, 'updated');
   env.BIFANG_TEST_MODE = 'denied';
-  const merge1 = driver.mergePullRequest('origin', created1, { head: head1 });
+  const merge1 = driver.mergePullRequest('origin', updated1, { head: head1 });
   assert.equal(merge1.status, 'skipped');
   assert.match(merge1.reason, /不具备自动合并权限|403/u);
   const cleanup1 = driver.finishPushCleanup('origin', { branch: task1.branch, head: head1, base, merged: false });
@@ -566,14 +570,16 @@ if (action === 'list') {
   assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/' + task1.branch).split(/\s/u)[0], head1);
 
   // 场景 2：仓库仅允许 squash 时自动回退到 --squash 合并，切回并对齐主分支，同时清理本地和远端业务分支。
-  fs.rmSync(path.join(prDirectory, 'pr.json'), { force: true });
+  fs.rmSync(recordPath, { force: true });
   const task2 = driver.createBranch(driver.planBranch({ type: 'fixed', summary: 'auto-merge', date: '2026-12-01' }));
   const head2 = write(root, 'b.txt', 'Fix B');
   const pr2 = driver.describePullRequest('origin', { branch: task2.branch, head: head2 });
   driver.pushBranch('origin', { branch: task2.branch, head: head2 }, pr2);
-  const created2 = driver.createPullRequest('origin', pr2);
+  seedReadyPr(pr2);
+  const updated2 = driver.createPullRequest('origin', pr2);
+  assert.equal(updated2.status, 'updated');
   env.BIFANG_TEST_MODE = 'squash-only';
-  const merge2 = driver.mergePullRequest('origin', created2, { head: head2 });
+  const merge2 = driver.mergePullRequest('origin', updated2, { head: head2 });
   assert.equal(merge2.status, 'merged');
   assert.equal(merge2.strategy, 'squash');
   // 模拟远端主分支合并推进。
