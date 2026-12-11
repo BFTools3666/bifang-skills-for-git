@@ -13,6 +13,7 @@ const protectedBranches = new Set(['main', 'master']);
 const releaseChannels = new Set(['test', 'beta', 'release']);
 const exactPathCase = ['-c', 'core.ignorecase=false'];
 const giteaScript = fileURLToPath(new URL('./gitea-pr.mjs', import.meta.url));
+const pullRequestBodyLimit = 65_536;
 
 /** 去掉会把命令重定向到其他仓库的 GIT_* 变量。 */
 function isolatedEnvironment(env = process.env) {
@@ -532,10 +533,11 @@ export function git({ root, initialization = false, env = process.env }) {
     assertReadyPullRequestTitle(description);
     const prTitle = prefix && !/^[a-z]+(?:\([^)]*\))?!?:\s/u.test(description)
       ? prefix + ': ' + description : description;
-    const commitLines = commits.length ? commits.map(line => `- ${line}`).join('\n') : `- ${head.slice(0, 7)}（无新增提交记录）`;
-    const fileLines = files.length ? files.map(line => `- ${line}`).join('\n') : '- 无变更文件记录';
-    const prBody = [
-      ...(body?.trim() ? [body.trim(), ''] : []),
+    let introduction = body?.trim() ?? '';
+    let commitLines = commits.map(line => `- ${line}`).join('\n');
+    let fileLines = files.length ? files.map(line => `- ${line}`).join('\n') : '- 无变更文件记录';
+    const renderBody = (intro = introduction) => [
+      ...(intro ? [intro, ''] : []),
       '## 本次改动内容',
       '',
       `- 源分支：\`${branch}\``,
@@ -548,7 +550,25 @@ export function git({ root, initialization = false, env = process.env }) {
       fileLines,
       ...(type ? ['', 'Bifang-Change-Type: ' + type] : []),
     ].join('\n');
-    return { base: targetBase, baseHead, head: branch, title: prTitle, body: prBody, commits, files };
+
+    // Bound UTF-8 bytes conservatively for GitHub's PR body limit.
+    const overLimit = () => Buffer.byteLength(renderBody()) > pullRequestBodyLimit;
+    const fileSummary = `- 共 ${files.length} 个文件，详细路径见 PR 的文件差异。`;
+    if (Buffer.byteLength(fileLines) > Buffer.byteLength(fileSummary) && overLimit()) fileLines = fileSummary;
+    const commitSummary = `- 共 ${commits.length} 条提交，详细记录见 PR 的提交列表。`;
+    if (Buffer.byteLength(commitLines) > Buffer.byteLength(commitSummary) && overLimit()) commitLines = commitSummary;
+    if (overLimit()) {
+      const notice = '已省略正文末尾内容。';
+      let remaining = pullRequestBodyLimit - Buffer.byteLength(renderBody(notice)) - 2;
+      let end = 0;
+      for (const character of introduction) {
+        remaining -= Buffer.byteLength(character);
+        if (remaining < 0) break;
+        end += character.length;
+      }
+      introduction = [introduction.slice(0, end).trimEnd(), notice].join('\n\n');
+    }
+    return { base: targetBase, baseHead, head: branch, title: prTitle, body: renderBody(), commits, files };
   }
 
   function spawnPrCli(cli, args) {

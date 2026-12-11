@@ -90,6 +90,40 @@ test('classified branch pulls remote primary, retains existing hooks, and descri
   assert.equal(run(root, 'ls-remote', 'origin', 'refs/heads/' + created.branch), '');
 });
 
+test('oversized PR bodies retain change summaries and full preview metadata', t => {
+  const { root, driver, run } = fixture(t, 'main');
+  const branch = 'feature-20261211-large-change';
+  run(root, 'switch', '-c', branch);
+  for (let index = 0; index < 500; index++) {
+    fs.writeFileSync(path.join(root, `file-${index}-${'a'.repeat(130)}`), '');
+  }
+  run(root, 'add', '.');
+  run(root, 'commit', '-m', 'Import assets');
+  const position = { branch, head: driver.oid('HEAD') };
+
+  const pr = driver.describePullRequest('origin', { ...position, body: '增加资源。' });
+  assert.ok(Buffer.byteLength(pr.body) <= 65_536);
+  assert.equal(pr.files.length, 500);
+  assert.match(pr.body, /增加资源。/u);
+  assert.match(pr.body, /Import assets/u);
+  assert.match(pr.body, /500 个文件/u);
+  assert.match(pr.body, /Bifang-Change-Type: feature$/u);
+
+  const expanded = driver.describePullRequest('origin', { ...position, body: '🎉'.repeat(20_000) });
+  assert.ok(Buffer.byteLength(expanded.body) <= 65_536);
+  assert.doesNotMatch(expanded.body, /\uFFFD/u);
+  assert.match(expanded.body, /已省略正文末尾/u);
+  assert.match(expanded.body, /Bifang-Change-Type: feature$/u);
+
+  const message = path.join(root, '.git', 'long-message');
+  fs.writeFileSync(message, 'x'.repeat(70_000));
+  run(root, 'commit', '--allow-empty', '-F', message);
+  const commitPr = driver.describePullRequest('origin', { branch, head: driver.oid('HEAD'), title: 'Import assets' });
+  assert.ok(Buffer.byteLength(commitPr.body) <= 65_536);
+  assert.equal(commitPr.commits.length, 2);
+  assert.match(commitPr.body, /2 条提交/u);
+});
+
 test('branch creation uses the default file hook when configured hooks are unavailable', t => {
   const { root, env, driver, run, base } = fixture(t);
   const head = driver.oid('HEAD');
