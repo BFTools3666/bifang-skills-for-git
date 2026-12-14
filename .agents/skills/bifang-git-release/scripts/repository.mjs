@@ -15,6 +15,16 @@ const exactPathCase = ['-c', 'core.ignorecase=false'];
 const giteaScript = fileURLToPath(new URL('./gitea-pr.mjs', import.meta.url));
 const pullRequestBodyLimit = 65_536;
 
+// Windows 的命令行长度有限，写索引或提交时一次传入全部字面路径，避免分批写入。
+function pathInput(paths) {
+  if (!paths.length || paths.some(file => !file || file.includes('\0'))) throw new Error('Git 路径不能为空或包含 NUL');
+  return { input: paths.join('\0') + '\0' };
+}
+
+function runWithPaths(run, args, paths) {
+  return run(['--literal-pathspecs', ...args, '--pathspec-from-file=-', '--pathspec-file-nul'], pathInput(paths));
+}
+
 /** 去掉会把命令重定向到其他仓库的 GIT_* 变量。 */
 function isolatedEnvironment(env = process.env) {
   const isolated = { ...env };
@@ -135,8 +145,9 @@ export function git({ root, initialization = false, env = process.env }) {
 
   function commit(paths, message) {
     validateCommitMessage(message);
-    run(['--literal-pathspecs', 'add', '--', ...paths]);
-    run(['--literal-pathspecs', 'commit', '-m', message, '--only', '--', ...paths]);
+    runWithPaths(run, ['add'], paths);
+    // 提交后按 HEAD 取结果，避免长文件名的逐条摘要撑爆子进程输出缓冲。
+    runWithPaths(run, ['commit', '--quiet', '-m', message, '--only'], paths);
     return oid('HEAD');
   }
 
@@ -161,17 +172,21 @@ export function git({ root, initialization = false, env = process.env }) {
       }
       const args = ['--git-dir=' + temporary, '--work-tree=' + repo.root,
         '-c', 'include.path=' + path.join(repo.commonDir, 'config'), '-c', 'core.bare=false',
-        '-c', 'core.hooksPath=' + hooks, ...exactPathCase, '--literal-pathspecs'];
-      const prepare = (...command) => run([...args, ...command], { env: { ...environment, GIT_OBJECT_DIRECTORY: objects } }).stdout.trimEnd();
+        '-c', 'core.hooksPath=' + hooks, ...exactPathCase];
+      const privateGit = (command, options) => run([...args, ...command], {
+        env: { ...environment, GIT_OBJECT_DIRECTORY: objects }, ...options,
+      });
+      const prepare = (...command) => privateGit(command).stdout.trimEnd();
       prepare('symbolic-ref', 'HEAD', ref);
       prepare('update-ref', ref, head);
       prepare('read-tree', head);
       // On a case-insensitive filesystem, the deleted spelling still opens the new file.
-      prepare('update-index', '--force-remove', '--', ...caseRemovedPaths);
-      prepare('add', '--', ...paths.filter(file => !caseRemovedPaths.includes(file)));
+      privateGit(['update-index', '--force-remove', '-z', '--stdin'], pathInput(caseRemovedPaths));
+      const remaining = paths.filter(file => !caseRemovedPaths.includes(file));
+      if (remaining.length) runWithPaths(privateGit, ['add'], remaining);
       const tree = prepare('write-tree');
       // commit --only rereads that spelling. Commit the private index against the reviewed parent instead.
-      prepare('commit', '-m', message);
+      prepare('commit', '--quiet', '-m', message);
       const next = prepare('rev-parse', '--verify', ref + '^{commit}');
       if (prepare('rev-parse', '--verify', next + '^{tree}') !== tree) {
         throw new Error('提交 hook 更改了已审阅的 Workspace 基线文件，暂存区未被修改');
@@ -198,13 +213,25 @@ export function git({ root, initialization = false, env = process.env }) {
   }
 
   function filesInScope(args, paths, { caseSensitive = false } = {}) {
-    return run([...(caseSensitive ? exactPathCase : []), '--literal-pathspecs', ...args, '--', ...paths])
-      .stdout.split('\0').filter(Boolean);
+    // diff、ls-files 和 ls-tree 不支持 --pathspec-from-file，只分批读取，给引号和固定参数留出空间。
+    const batches = [];
+    let remaining = 0;
+    for (const file of paths) {
+      const size = Buffer.byteLength(file) + 3;
+      if (size > remaining) {
+        batches.push([]);
+        remaining = 16_384;
+      }
+      batches.at(-1).push(file);
+      remaining -= size;
+    }
+    return batches.flatMap(batch => run([...(caseSensitive ? exactPathCase : []), '--literal-pathspecs', ...args, '--', ...batch])
+      .stdout.split('\0').filter(Boolean));
   }
 
   function stagedFiles(paths, options) {
-    const renames = options?.caseSensitive ? ['--no-renames'] : [];
-    return filesInScope(['diff', '--cached', '--name-only', '-z', ...renames], paths, options);
+    // 回滚需要重命名两端的路径，无论它们是否在同一批。
+    return filesInScope(['diff', '--cached', '--name-only', '-z', '--no-renames'], paths, options);
   }
 
   function baselineFiles(paths, options) {
@@ -239,8 +266,8 @@ export function git({ root, initialization = false, env = process.env }) {
       if (caseSensitive || oid('HEAD') !== position.head) throw error;
       const staged = stagedFiles(paths);
       if (staged.length) {
-        if (position.head) run(['--literal-pathspecs', 'restore', '--staged', '--', ...staged]);
-        else run(['--literal-pathspecs', 'rm', '--cached', '--quiet', '-f', '--ignore-unmatch', '--', ...staged]);
+        if (position.head) runWithPaths(run, ['restore', '--staged'], staged);
+        else runWithPaths(run, ['rm', '--cached', '--quiet', '-f', '--ignore-unmatch'], staged);
       }
       throw error;
     }
@@ -993,9 +1020,7 @@ export function git({ root, initialization = false, env = process.env }) {
     supportsCaseSensitiveBaseline: true,
     baselineFiles, changedBaselinePaths,
     readCommitted: (head, file) => run(['show', head + ':' + file]).stdout,
-    // 一次 ls-tree 返回给定路径中已在提交里的条目，替代逐个 rev-parse。
-    committedPaths: (head, paths) => new Set(paths.length ? run(['--literal-pathspecs', 'ls-tree', '--name-only', '-z', head, '--',
-      ...paths]).stdout.split('\0').filter(Boolean) : []),
+    committedPaths: (head, paths) => new Set(filesInScope(['ls-tree', '--name-only', '-z', head], paths)),
     remoteBranch: (remote, branch) => remoteRefs(remote, ['refs/heads/' + branch]).get('refs/heads/' + branch) ?? null,
     branchChanges,
     pushBranch: (remote, { branch, head }, pr) => {
@@ -1022,14 +1047,14 @@ export function git({ root, initialization = false, env = process.env }) {
     unstage(paths) {
       if (!paths.length) return;
       const staged = stagedFiles(paths);
-      if (staged.length) run(['--literal-pathspecs', 'restore', '--staged', '--', ...staged]);
+      if (staged.length) runWithPaths(run, ['restore', '--staged'], staged);
     },
     commitFiles: head => run(['diff-tree', '--no-commit-id', '--name-only', '-z', '-r', head]).stdout.split('\0').filter(Boolean) };
 }
 
 function initializationDriver(root, env) {
   const location = path.join(root, '.git');
-  const run = args => runGit(root, args, { env });
+  const run = (args, options) => runGit(root, args, { env, ...options });
   function files() {
     if (fs.lstatSync(location, { throwIfNoEntry: false })) throw new Error('项目已存在 Git 仓库');
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'bifang-git-index-'));
@@ -1053,8 +1078,8 @@ function initializationDriver(root, env) {
       checkInstallation(root);
       const message = 'chore: 初始化项目';
       validateCommitMessage(message);
-      run(['--literal-pathspecs', 'add', '--', ...paths]);
-      run(['commit', '-m', message]);
+      runWithPaths(run, ['add'], paths);
+      run(['commit', '--quiet', '-m', message]);
       const head = run(['rev-parse', 'HEAD']).stdout.trim();
       if (run(['status', '--porcelain=v1', '--untracked-files=all']).stdout ||
           run(['rev-list', '--count', 'HEAD']).stdout.trim() !== '1' ||

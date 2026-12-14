@@ -161,6 +161,35 @@ test('branch classification corrects a copied trailer, preserves body examples a
   assert.equal(run(root, 'rev-parse', 'HEAD'), head);
 });
 
+test('large literal baselines roll back both sides of a rename and commit once without unrelated staging', t => {
+  const { root, driver, run } = fixture(t);
+  const position = driver.inspectBaseline();
+  // 转义后的创建摘要也超过 spawnSync 默认的 1 MiB 输出上限。
+  run(root, 'config', 'core.quotePath', 'true');
+  const names = Array.from({ length: 1200 }, (_, index) => `member ${index} ${'长'.repeat(74)}`);
+  const paths = ['initial', ...names, 'changed [1]'];
+  assert.ok(paths.join(' ').length > 32_767);
+  fs.renameSync(path.join(root, 'initial'), path.join(root, 'changed [1]'));
+  for (const name of names) fs.writeFileSync(path.join(root, name), name);
+  fs.writeFileSync(path.join(root, 'changed 1'), 'unrelated');
+  run(root, 'add', '--', 'changed 1');
+  assert.deepEqual(driver.baselineFiles(paths), [...paths].sort());
+  assert.deepEqual(driver.changedBaselinePaths(paths), [...paths].sort());
+
+  const hook = path.join(root, '.git', 'hooks', 'pre-commit');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, '#!/bin/sh\necho reject-large-baseline >&2\nexit 1\n', { mode: 0o755 });
+  assert.throws(() => driver.baseline({ paths, position }), /reject-large-baseline/u);
+  assert.deepEqual(driver.inspectBaseline(), position);
+  assert.equal(run(root, 'diff', '--cached', '--name-only', '--no-renames'), 'changed 1');
+
+  fs.unlinkSync(hook);
+  const head = driver.baseline({ paths, position });
+  assert.equal(driver.oid('HEAD^'), position.head);
+  assert.deepEqual(driver.committedPaths(head, paths), new Set(paths.slice(1)));
+  assert.equal(run(root, 'status', '--porcelain'), 'A  "changed 1"');
+});
+
 test('Windows baseline commits the exact renamed case and preserves staging on rejection and a branch race', {
   skip: process.platform !== 'win32',
 }, t => {
