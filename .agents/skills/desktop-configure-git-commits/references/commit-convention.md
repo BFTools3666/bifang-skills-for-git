@@ -40,7 +40,7 @@ Test:
 | `style` | 不影响语义的格式或代码风格变化 | `style: 应用 rustfmt 格式` |
 | `docs` | 文档变化 | `docs(api): 补充上传示例` |
 | `test` | 测试或测试基础设施变化 | `test(queue): 覆盖重试耗尽场景` |
-| `build` | 构建系统或依赖变化 | `build: 更新 Tauri 兼容范围` |
+| `build` | 构建系统或依赖变化 | `build: 更新宿主依赖兼容范围` |
 | `ci` | CI/CD 工作流变化 | `ci: 增加发布候选工作流` |
 | `chore` | 其他明确的工程维护 | `chore: 删除未使用资产` |
 | `revert` | 明确回滚既有提交 | `revert: 回滚图片队列重构` |
