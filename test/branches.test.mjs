@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { branchDriver } from '../.agents/skills/bifang-git-release/scripts/branches.mjs';
+import { branchDriver, installRustHook } from '../.agents/skills/bifang-git-release/scripts/branches.mjs';
 import { git } from '../.agents/skills/bifang-git-release/scripts/repository.mjs';
 import { runGit } from '../.agents/skills/desktop-configure-git-commits/scripts/configure_git_commit.mjs';
 
@@ -122,6 +122,46 @@ test('oversized PR bodies retain change summaries and full preview metadata', t 
   assert.ok(Buffer.byteLength(commitPr.body) <= 65_536);
   assert.equal(commitPr.commits.length, 2);
   assert.match(commitPr.body, /2 条提交/u);
+});
+
+test('Rust checks preserve existing pre-commit hooks and work with legacy file hooks', t => {
+  const { root, env, run, driver } = fixture(t);
+  const common = fs.realpathSync(path.join(root, '.git'));
+  const hook = path.join(common, 'hooks', 'pre-commit');
+  const existing = '#!/bin/sh\necho existing >> trace\n';
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, existing, { mode: 0o755 });
+  const legacy = (args, options) => args.includes('hook') && args.includes('list')
+    ? { returncode: 1, stdout: '' } : runGit(root, args, { ...options, env });
+  const scripts = { 'deslop.mjs': Buffer.from("import { appendFileSync } from 'node:fs'; appendFileSync('trace', 'rust\\n');"),
+    'lifecycle-io.mjs': Buffer.alloc(0), 'cargo_device_config.mjs': Buffer.alloc(0) };
+  assert.throws(() => installRustHook(legacy, common, scripts), /已有提交 hook/u);
+  assert.equal(fs.readFileSync(hook, 'utf8'), existing);
+  const configured = runGit(root, ['hook', 'list', 'pre-commit'], { env, check: false }).returncode === 0;
+  if (configured) {
+    driver.installRustHook(scripts);
+    driver.installRustHook(scripts);
+    assert.equal(fs.readFileSync(hook, 'utf8'), existing);
+  } else {
+    fs.unlinkSync(hook);
+    installRustHook(legacy, common, scripts);
+  }
+  fs.writeFileSync(path.join(root, 'probe.rs'), '');
+  run(root, 'add', 'probe.rs');
+  run(root, 'commit', '-m', 'Run both hooks');
+  assert.deepEqual(fs.readFileSync(path.join(root, 'trace'), 'utf8').trim().split(/\r?\n/u).sort(),
+    configured ? ['existing', 'rust'] : ['rust']);
+
+  const next = path.join(root, 'other.git');
+  run(root, 'init', '--template=', next);
+  const older = (args, options) => args.includes('hook') && args.includes('list')
+    ? { returncode: 1, stdout: '' } : runGit(next, args, { ...options, env });
+  installRustHook(older, fs.realpathSync(path.join(next, '.git')), scripts);
+  git({ root: next, env }).installRustHook(scripts);
+  fs.writeFileSync(path.join(next, 'Cargo.toml'), '');
+  run(next, 'add', 'Cargo.toml');
+  run(next, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'Upgraded Git');
+  assert.equal(fs.readFileSync(path.join(next, 'trace'), 'utf8').trim(), 'rust');
 });
 
 test('branch creation uses the default file hook when configured hooks are unavailable', t => {

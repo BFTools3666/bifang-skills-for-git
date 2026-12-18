@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeAtomic } from '../../desktop-configure-git-commits/scripts/configure_git_commit.mjs';
 
 const types = new Set(['feature', 'fixed', 'reconstructor']);
 export function branchType(branch) {
@@ -65,34 +66,69 @@ export function refreshOwnedBranchHooks(commonDir) {
   }
 }
 
-function installHook(run, commonDir) {
-  const command = 'sh "$(git rev-parse --git-common-dir)/bifang-classify-commit"';
-  const prefix = 'hook.bifang-classify-change.';
+const rustHook = `#!/bin/sh
+git diff --cached --quiet --no-ext-diff --no-renames -- '*.rs' 'Cargo.toml' '*/Cargo.toml'
+case $? in
+  0) exit 0 ;;
+  1) ;;
+  *) echo '无法读取 Git 暂存区' >&2; exit 1 ;;
+esac
+exec node "$(git rev-parse --git-common-dir)/bifang-rust-check/deslop.mjs"
+`;
+
+function installHook(run, commonDir, { event, name, filename, script, prepare }) {
+  const command = 'sh "$(git rev-parse --git-common-dir)/' + filename + '"';
+  const prefix = 'hook.' + name + '.';
   const key = prefix + 'event';
-  const probe = run(['-c', key + '=prepare-commit-msg', '-c', prefix + 'command=true', 'hook', 'list', 'prepare-commit-msg'], { check: false });
-  const supportsConfig = probe.returncode === 0 && probe.stdout.split(/\r?\n/u).includes('bifang-classify-change');
-  const file = supportsConfig ? path.join(commonDir, 'bifang-classify-commit') :
-    path.resolve(run(['rev-parse', '--path-format=absolute', '--git-path', 'hooks/prepare-commit-msg']).stdout.trimEnd());
+  const probe = run(['-c', key + '=' + event, '-c', prefix + 'command=true', 'hook', 'list', event], { check: false });
+  const legacy = path.resolve(run(['rev-parse', '--path-format=absolute', '--git-path', 'hooks/' + event]).stdout.trimEnd());
+  // Git 升级后仍沿用本仓库已安装的文件钩子，避免同时触发两次。
+  const ownsLegacy = path.dirname(legacy) === path.join(commonDir, 'hooks') &&
+    fs.lstatSync(legacy, { throwIfNoEntry: false })?.isFile() && fs.readFileSync(legacy, 'utf8') === script;
+  const supportsConfig = !ownsLegacy && probe.returncode === 0 && probe.stdout.split(/\r?\n/u).includes(name);
+  const file = supportsConfig ? path.join(commonDir, filename) : legacy;
   const existing = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (existing && (!existing.isFile() || ![hookScript, previousHookScript].includes(fs.readFileSync(file, 'utf8')))) {
-    throw new Error('已有提交 hook，已保留原文件；请使用支持配置式 hook 的 Git 2.54 或以上版本以并存分类 hook');
+  const owned = script === hookScript ? [hookScript, previousHookScript] : [script];
+  if (existing && (!existing.isFile() || !owned.includes(fs.readFileSync(file, 'utf8')))) {
+    throw new Error('已有提交 hook，已保留原文件。请使用支持配置式 hook 的 Git 2.54 或以上版本以并存 ' + event);
   }
   if (supportsConfig) {
-    for (const [field, expected] of [['command', command], ['event', 'prepare-commit-msg'], ['enabled', 'true']]) {
+    for (const [field, expected] of [['command', command], ['event', event], ['enabled', 'true']]) {
       const values = run(['config', '--get-all', prefix + field], { check: false }).stdout.trimEnd();
-      if (values && values !== expected) throw new Error('分类 hook 配置已被占用：' + prefix + field);
+      if (values && values !== expected) throw new Error(event + ' hook 配置已被占用：' + prefix + field);
     }
   } else if (path.dirname(file) !== path.join(commonDir, 'hooks') || fs.lstatSync(path.dirname(file), { throwIfNoEntry: false })?.isSymbolicLink()) {
     throw new Error('当前 Git 使用自定义 hooksPath；请使用支持配置式 hook 的 Git 2.54 或以上版本以保留已有 hooks');
   }
+  prepare?.();
   if (!existing) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, hookScript, { flag: 'wx', mode: 0o755 });
-  } else updateOwnedHook(file);
+    fs.writeFileSync(file, script, { flag: 'wx', mode: 0o755 });
+  } else if (script === hookScript) updateOwnedHook(file);
+  if (!supportsConfig && process.platform !== 'win32') fs.chmodSync(file, 0o755);
   if (supportsConfig) {
     run(['config', '--local', prefix + 'command', command]);
-    run(['config', '--local', key, 'prepare-commit-msg']);
+    run(['config', '--local', key, event]);
   }
+}
+
+export function installRustHook(run, commonDir, files) {
+  installHook(run, commonDir, {
+    event: 'pre-commit', name: 'bifang-deslop-please', filename: 'bifang-deslop-please', script: rustHook,
+    prepare() {
+      // 钩子运行本机 Harness 安装的脚本，避免直接执行待提交的受管层代码。
+      const target = path.join(commonDir, 'bifang-rust-check');
+      const entry = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (entry && !entry.isDirectory()) throw new Error('Rust 提交检查路径已被占用：' + target);
+      for (const name of ['deslop.mjs', 'lifecycle-io.mjs', 'cargo_device_config.mjs']) {
+        const file = path.join(target, name);
+        const previous = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (previous && !previous.isFile()) throw new Error('Rust 提交检查脚本路径已被占用：' + file);
+        if (previous && fs.readFileSync(file).equals(files[name])) continue;
+        writeAtomic(file, files[name]);
+      }
+    },
+  });
 }
 
 export function branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, fetchObjects, commonDir }) {
@@ -162,7 +198,8 @@ export function branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, 
     if (localBase && localBase !== plan.baseHead && occupiedInOtherWorktree(localBaseRef)) {
       throw new Error(`其他工作树已检出主分支 ${plan.base}，无法与远端主分支对齐`);
     }
-    installHook(run, commonDir);
+    installHook(run, commonDir, { event: 'prepare-commit-msg', name: 'bifang-classify-change',
+      filename: 'bifang-classify-commit', script: hookScript });
     run(['switch', '--no-overwrite-ignore', '--no-track', '-c', plan.branch, plan.baseHead]);
     if (plan.sourceHead === undefined) {
       try {

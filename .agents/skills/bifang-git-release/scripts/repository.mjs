@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { branchDriver, branchType, primaryMergePrefix, refreshOwnedBranchHooks } from './branches.mjs';
+import { branchDriver, branchType, installRustHook, primaryMergePrefix, refreshOwnedBranchHooks } from './branches.mjs';
 import { assertReadyPullRequest, assertReadyPullRequestTitle } from './pull-request-policy.mjs';
 import { cleanupDriver } from '../../bifang-git-cleanup/scripts/cleanup.mjs';
 import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGit, validateCommitMessage } from '../../desktop-configure-git-commits/scripts/configure_git_commit.mjs';
@@ -169,6 +169,10 @@ export function git({ root, initialization = false, env = process.env }) {
       const hookFile = path.join(repo.commonDir, ownedHook);
       if (fs.lstatSync(hookFile, { throwIfNoEntry: false })?.isFile()) {
         fs.copyFileSync(hookFile, path.join(temporary, ownedHook));
+      }
+      for (const name of ['bifang-deslop-please', 'bifang-rust-check']) {
+        const source = path.join(repo.commonDir, name);
+        if (fs.existsSync(source)) fs.cpSync(source, path.join(temporary, name), { recursive: true });
       }
       const args = ['--git-dir=' + temporary, '--work-tree=' + repo.root,
         '-c', 'include.path=' + path.join(repo.commonDir, 'config'), '-c', 'core.bare=false',
@@ -1009,6 +1013,7 @@ export function git({ root, initialization = false, env = process.env }) {
   }
 
   return { ...branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, fetchObjects, commonDir: repo.commonDir }),
+    installRustHook: files => installRustHook(run, repo.commonDir, files),
     ...cleanupDriver({ run, oid, mainBranch, remoteDefaultBranch, remoteRefs, fetchObjects, assertPushRemote, mergedPullRequest, commonDir: repo.commonDir }),
     readyPullRequestCreation: true,
     inspect, inspectShip, inspectTaggedSource, inspectBranch, commit, tag, releaseChannelHead, finishRelease, remoteKnown, isRemoteEmpty, assertPushAllowed,
@@ -1067,15 +1072,16 @@ function initializationDriver(root, env) {
       fs.rmSync(temporary, { recursive: true, force: true });
     }
   }
-  function baseline({ paths, fallbackUsername }) {
+  function baseline({ paths, fallbackUsername, rustHook }) {
     fs.mkdirSync(location);
     const created = fs.lstatSync(location);
     try {
       run(['init', '--initial-branch=main']);
-      resolveRepository(root);
+      const repo = resolveRepository(root);
       bootstrapIdentity(root, { fallbackUsername });
       install(root, { replace: false });
       checkInstallation(root);
+      if (rustHook) installRustHook(run, repo.commonDir, rustHook);
       const message = 'chore: 初始化项目';
       validateCommitMessage(message);
       runWithPaths(run, ['add'], paths);

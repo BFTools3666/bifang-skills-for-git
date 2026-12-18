@@ -21,6 +21,8 @@ node scripts/harness.mjs branch start --root <根目录> --project <成员> --ty
 
 新分支上的提交由仓库级 prepare-commit-msg hook 写入当前分支的 `Bifang-Change-Type` 尾注，使快进或 rebase 合并后也能判断类别。复制消息中已有一条分类尾注时自动纠正，存在多条时提示保留一条再提交。正文中的示例原样保留。支持配置式 hook 的 Git 与现有 hook 并存；旧版使用默认 hooks 目录中的空闲槽位。
 
+受管 Rust 仓库的 `pre-commit` 在暂存了 `.rs` 或 `Cargo.toml` 变更时检查暂存快照。新克隆和旧仓库通过 `branch sync` 补装。该钩子与提交分类钩子独立，既有第三方钩子会保留。
+
 ## 提交、推送与 PR
 
 用户说「提交」时，先核对本轮差异和工作分支，按 `git.commits` 规范提交本轮改动，保留无关改动。本轮变更已有本地提交时，核对待推送的提交后从推送继续。用户说「仅本地提交」时，完成本地提交即结束。
