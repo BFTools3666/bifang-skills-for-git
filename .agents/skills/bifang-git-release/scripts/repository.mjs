@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { branchDriver, branchType, installNshHook, installRustHook, primaryMergePrefix, refreshOwnedBranchHooks } from './branches.mjs';
+import { branchDriver, branchType, installNshHook, installRustHook, nshHookFiles, primaryMergePrefix, refreshOwnedBranchHooks } from './branches.mjs';
 import { assertReadyPullRequest, assertReadyPullRequestTitle } from './pull-request-policy.mjs';
 import { cleanupDriver } from '../../bifang-git-cleanup/scripts/cleanup.mjs';
 import { bootstrapIdentity, checkInstallation, install, resolveRepository, runGit, validateCommitMessage } from '../../desktop-configure-git-commits/scripts/configure_git_commit.mjs';
@@ -1013,6 +1013,7 @@ export function git({ root, initialization = false, env = process.env }) {
   }
 
   return { ...branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, fetchObjects, commonDir: repo.commonDir }),
+    nshHookFiles,
     installNshHook: files => installNshHook(run, repo.commonDir, files),
     installRustHook: files => installRustHook(run, repo.commonDir, files),
     ...cleanupDriver({ run, oid, mainBranch, remoteDefaultBranch, remoteRefs, fetchObjects, assertPushRemote, mergedPullRequest, commonDir: repo.commonDir }),

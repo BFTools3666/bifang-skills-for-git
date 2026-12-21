@@ -167,17 +167,28 @@ test('Rust checks preserve existing pre-commit hooks and work with legacy file h
 test('source check installs once, refreshes in place and propagates failures', t => {
   const { root, run, driver } = fixture(t);
   const install = code => driver.installNshHook({
-    'nsh-precommit.mjs': Buffer.from("import { appendFileSync } from 'node:fs'; appendFileSync('trace', 'nsh\\n'); process.exit(" + code + ");"),
+    'lifecycle-io.mjs': Buffer.from('export const status = ' + code + ';'),
+    'nsh-pack-files.mjs': Buffer.from("export { status } from './lifecycle-io.mjs';"),
+    'nsh-precommit.mjs': Buffer.from("import { status } from './nsh-pack-files.mjs'; import { appendFileSync } from 'node:fs'; appendFileSync('trace', 'nsh\\n'); process.exit(status);"),
     'sources.json': Buffer.from('{}'),
   });
   install(1);
+  const key = 'hook.bifang-nsh.command';
+  const configured = fs.existsSync(path.join(root, '.git/bifang-nsh'));
+  if (configured) run(root, 'config', '--local', key, 'sh "$(git rev-parse --git-common-dir)/bifang-nsh"');
   install(1);
+  if (configured) assert.match(run(root, 'config', '--get', key), /exec node \.git\/bifang-nsh-check\//u);
   const before = driver.oid('HEAD');
   assert.throws(() => run(root, 'commit', '--allow-empty', '-m', 'Rejected'));
   assert.equal(driver.oid('HEAD'), before);
   install(0);
   run(root, 'commit', '--allow-empty', '-m', 'Accepted');
   assert.equal(fs.readFileSync(path.join(root, 'trace'), 'utf8'), 'nsh\nnsh\n');
+  if (configured) {
+    run(root, 'config', '--local', key, 'echo custom');
+    assert.throws(() => install(0), /配置已被占用/u);
+    assert.equal(run(root, 'config', '--get', key).trim(), 'echo custom');
+  }
 });
 
 test('branch creation uses the default file hook when configured hooks are unavailable', t => {

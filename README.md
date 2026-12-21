@@ -10,4 +10,6 @@
 
 Harness 及 NSH、Rust 能力包的源码仓由 Harness 在同步源码时安装独立的 `bifang-nsh` 提交检查。只对涉及 NSH 的暂存变更执行[本地从零回归](https://github.com/BFTools3666/bifang-harness/blob/main/GUIDE.md#nsh-从零验证)。跨仓改动应在首次提交前分别暂存，后续提交自动复用同一份通过记录。下游项目沿用原有检查。
 
+支持配置式钩子的 Git 在普通源码仓中直接启动私有目录里的 Node 检查脚本，省去两次 Git 目录查询。特殊 Git 目录布局仍由 Git 定位。自动更新只接管本工具登记的命令和辅助文件，保留用户已有的钩子。
+
 在同级 Harness 检出目录运行 `node scripts/harness.mjs load --packs-dir .. --select git.release` 查看发布 Skill 与前置能力。

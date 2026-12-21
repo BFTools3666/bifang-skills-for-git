@@ -77,7 +77,11 @@ exec node "$(git rev-parse --git-common-dir)/bifang-rust-check/deslop.mjs"
 `;
 
 function installHook(run, commonDir, { event, name, filename, script, prepare }) {
-  const command = 'sh "$(git rev-parse --git-common-dir)/' + filename + '"';
+  const wrapper = 'sh "$(git rev-parse --git-common-dir)/' + filename + '"';
+  // Pre-commit runs at the checkout root. Keep Git's directory resolution for nonstandard layouts.
+  const command = name === 'bifang-nsh'
+    ? 'if test -d .git && test -z "$GIT_DIR$GIT_COMMON_DIR" && test ! -f .git/commondir; then exec node .git/bifang-nsh-check/nsh-precommit.mjs; else ' + wrapper + '; fi'
+    : wrapper;
   const prefix = 'hook.' + name + '.';
   const key = prefix + 'event';
   const probe = run(['-c', key + '=' + event, '-c', prefix + 'command=true', 'hook', 'list', event], { check: false });
@@ -95,6 +99,7 @@ function installHook(run, commonDir, { event, name, filename, script, prepare })
   if (supportsConfig) {
     for (const [field, expected] of [['command', command], ['event', event], ['enabled', 'true']]) {
       const values = run(['config', '--get-all', prefix + field], { check: false }).stdout.trimEnd();
+      if (field === 'command' && existing && values === wrapper) continue;
       if (values && values !== expected) throw new Error(event + ' hook 配置已被占用：' + prefix + field);
     }
   } else if (path.dirname(file) !== path.join(commonDir, 'hooks') || fs.lstatSync(path.dirname(file), { throwIfNoEntry: false })?.isSymbolicLink()) {
@@ -136,9 +141,12 @@ export function installRustHook(run, commonDir, files) {
     ['deslop.mjs', 'lifecycle-io.mjs', 'cargo_device_config.mjs']);
 }
 
+export const nshHookFiles = ['lifecycle-io.mjs', 'nsh-pack-files.mjs', 'sources.json', 'nsh-precommit.mjs'];
+
 export function installNshHook(run, commonDir, files) {
   const script = '#!/bin/sh\nexec node "$(git rev-parse --git-common-dir)/bifang-nsh-check/nsh-precommit.mjs"\n';
-  installCheck(run, commonDir, 'bifang-nsh', script, 'bifang-nsh-check', files, ['nsh-precommit.mjs', 'sources.json']);
+  const names = files['nsh-pack-files.mjs'] ? nshHookFiles : ['sources.json', 'nsh-precommit.mjs'];
+  installCheck(run, commonDir, 'bifang-nsh', script, 'bifang-nsh-check', files, names);
 }
 
 export function branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, fetchObjects, commonDir }) {
