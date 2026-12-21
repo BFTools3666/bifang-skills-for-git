@@ -112,23 +112,33 @@ function installHook(run, commonDir, { event, name, filename, script, prepare })
   }
 }
 
-export function installRustHook(run, commonDir, files) {
+// 只安装 Harness 提供的固定文件。提交时从 Git 私有目录执行，避免读取工作区中未暂存的检查脚本。
+function installCheck(run, commonDir, name, script, directory, files, names) {
   installHook(run, commonDir, {
-    event: 'pre-commit', name: 'bifang-deslop-please', filename: 'bifang-deslop-please', script: rustHook,
+    event: 'pre-commit', name, filename: name, script,
     prepare() {
-      // 钩子运行本机 Harness 安装的脚本，避免直接执行待提交的受管层代码。
-      const target = path.join(commonDir, 'bifang-rust-check');
+      const target = path.join(commonDir, directory);
       const entry = fs.lstatSync(target, { throwIfNoEntry: false });
-      if (entry && !entry.isDirectory()) throw new Error('Rust 提交检查路径已被占用：' + target);
-      for (const name of ['deslop.mjs', 'lifecycle-io.mjs', 'cargo_device_config.mjs']) {
-        const file = path.join(target, name);
+      if (entry && !entry.isDirectory()) throw new Error('提交检查路径已被占用：' + target);
+      for (const filename of names) {
+        const file = path.join(target, filename);
         const previous = fs.lstatSync(file, { throwIfNoEntry: false });
-        if (previous && !previous.isFile()) throw new Error('Rust 提交检查脚本路径已被占用：' + file);
-        if (previous && fs.readFileSync(file).equals(files[name])) continue;
-        writeAtomic(file, files[name]);
+        if (previous && !previous.isFile()) throw new Error('提交检查脚本路径已被占用：' + file);
+        if (previous && fs.readFileSync(file).equals(files[filename])) continue;
+        writeAtomic(file, files[filename]);
       }
     },
   });
+}
+
+export function installRustHook(run, commonDir, files) {
+  installCheck(run, commonDir, 'bifang-deslop-please', rustHook, 'bifang-rust-check', files,
+    ['deslop.mjs', 'lifecycle-io.mjs', 'cargo_device_config.mjs']);
+}
+
+export function installNshHook(run, commonDir, files) {
+  const script = '#!/bin/sh\nexec node "$(git rev-parse --git-common-dir)/bifang-nsh-check/nsh-precommit.mjs"\n';
+  installCheck(run, commonDir, 'bifang-nsh', script, 'bifang-nsh-check', files, ['nsh-precommit.mjs', 'sources.json']);
 }
 
 export function branchDriver({ run, oid, inspectBranch, mainBranch, remoteRefs, fetchObjects, commonDir }) {

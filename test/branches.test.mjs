@@ -164,6 +164,22 @@ test('Rust checks preserve existing pre-commit hooks and work with legacy file h
   assert.equal(fs.readFileSync(path.join(next, 'trace'), 'utf8').trim(), 'rust');
 });
 
+test('source check installs once, refreshes in place and propagates failures', t => {
+  const { root, run, driver } = fixture(t);
+  const install = code => driver.installNshHook({
+    'nsh-precommit.mjs': Buffer.from("import { appendFileSync } from 'node:fs'; appendFileSync('trace', 'nsh\\n'); process.exit(" + code + ");"),
+    'sources.json': Buffer.from('{}'),
+  });
+  install(1);
+  install(1);
+  const before = driver.oid('HEAD');
+  assert.throws(() => run(root, 'commit', '--allow-empty', '-m', 'Rejected'));
+  assert.equal(driver.oid('HEAD'), before);
+  install(0);
+  run(root, 'commit', '--allow-empty', '-m', 'Accepted');
+  assert.equal(fs.readFileSync(path.join(root, 'trace'), 'utf8'), 'nsh\nnsh\n');
+});
+
 test('branch creation uses the default file hook when configured hooks are unavailable', t => {
   const { root, env, driver, run, base } = fixture(t);
   const head = driver.oid('HEAD');

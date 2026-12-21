@@ -8,4 +8,6 @@
 
 - [`git.cleanup`](.agents/skills/bifang-git-cleanup/SKILL.md) 预览并删除已完整合入远端主分支且没有独立改动的本地及远端分支。
 
+Harness 及 NSH、Rust 能力包的源码仓由 Harness 在同步源码时安装独立的 `bifang-nsh` 提交检查。只对涉及 NSH 的暂存变更执行[本地从零回归](https://github.com/BFTools3666/bifang-harness/blob/main/GUIDE.md#nsh-从零验证)。跨仓改动应在首次提交前分别暂存，后续提交自动复用同一份通过记录。下游项目沿用原有检查。
+
 在同级 Harness 检出目录运行 `node scripts/harness.mjs load --packs-dir .. --select git.release` 查看发布 Skill 与前置能力。
